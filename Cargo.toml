@@ -10,6 +10,7 @@ repository = "https://github.com/Aeron/sklz"
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
+inquire = { version = "0.9.5", default-features = false, features = ["console"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
 tempfile = "3"

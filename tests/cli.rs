@@ -235,7 +235,10 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     fs::write(alpha.join("asset.bin"), [0, 42, 255])?;
     commit(repo.path())?;
 
-    assert!(failure(cli(home.path()).args(["add", source]).output()?).contains("multiple skills"));
+    let stderr = failure(cli(home.path()).args(["add", source]).output()?);
+    assert!(stderr.contains("multiple skills found: alpha, beta, gamma"));
+    assert!(stderr.contains("repeat --skill NAME or use --all"));
+    assert!(!home.path().join(".agents").exists());
     assert!(
         failure(
             cli(home.path())

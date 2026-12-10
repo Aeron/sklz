@@ -4,10 +4,12 @@ use crate::{
     source,
     store::{self, InstallMode, Source, Store},
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use inquire::MultiSelect;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
+use std::io::{IsTerminal, stderr, stdin};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -52,6 +54,9 @@ enum Command {
 #[derive(Args)]
 struct AddArgs {
     /// GitHub owner/repo, Git URL, local Git path, or SKILL.md URL with --exact.
+    ///
+    /// With no selector, installs a single skill directly or prompts in a terminal
+    /// when multiple skills are found. Use --skill or --all in scripts.
     source: String,
     /// Selects every skill in the repository.
     #[arg(long, conflicts_with_all = ["skills", "exact"])]
@@ -72,7 +77,7 @@ pub(crate) fn run() -> Result<()> {
     let Cli { command } = Cli::parse();
     let home = std::env::home_dir().context("could not find your home directory")?;
     match command {
-        Command::Add(args) => add(&mut Store::open(&home)?, args),
+        Command::Add(args) => add(&home, args),
         Command::List => list(&home),
         Command::Remove { name } => {
             Store::open(&home)?.remove(&name)?;
@@ -101,13 +106,14 @@ fn list(home: &Path) -> Result<()> {
 }
 
 /// Adds or adopts the requested skills from Git or a raw URL.
-fn add(store: &mut Store, args: AddArgs) -> Result<()> {
+fn add(home: &Path, args: AddArgs) -> Result<()> {
     let mode = if args.adopt {
         InstallMode::Adopt
     } else {
         InstallMode::Add
     };
     if args.exact {
+        let store = &mut Store::open(home)?;
         if let Some((url, path, checkout)) = source::exact_git_skill(&args.source)? {
             let dir = source::skill_dir(checkout.path(), &path)?;
             let name = source::git_skill_name(&dir)?;
@@ -128,30 +134,29 @@ fn add(store: &mut Store, args: AddArgs) -> Result<()> {
             },
         );
     }
-    add_repo(store, &args.source, args.all, &args.skills, mode)
+    add_repo(home, &args.source, args.all, args.skills, mode)
 }
 
 /// Resolves the selected repository skills before installing or adopting them.
 fn add_repo(
-    store: &mut Store,
+    home: &Path,
     input: &str,
     all: bool,
-    requested: &[String],
+    mut requested: Vec<String>,
     mode: InstallMode,
 ) -> Result<()> {
-    for name in requested {
+    for name in &requested {
         source::validate_name(name)?;
     }
     let repo = source::git_source(input)?;
     let checkout = source::clone_repo(&repo)?;
-    let found = source::discover(checkout.path(), requested)?;
+    let found = source::discover(checkout.path(), &requested)?;
     ensure!(!found.is_empty(), "no valid SKILL.md files found");
     if !all && requested.is_empty() && found.len() > 1 {
-        let names: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
-        bail!(
-            "multiple skills found: {}; repeat --skill NAME or use --all",
-            names.join(", ")
-        );
+        requested = pick_skills(found.iter().map(|(name, _)| name.clone()).collect())?;
+        if requested.is_empty() {
+            return Ok(());
+        }
     }
 
     // Resolving selections and collisions before writing any skill
@@ -167,10 +172,11 @@ fn add_repo(
     }
     for name in requested {
         ensure!(
-            selected.contains_key(name),
+            selected.contains_key(&name),
             "skill {name:?} not found in {repo}"
         );
     }
+    let mut store = Store::open(home)?;
     for name in selected.keys() {
         store.ensure_target(name, mode)?;
     }
@@ -178,7 +184,7 @@ fn add_repo(
     for (name, path) in selected {
         let dir = source::skill_dir(checkout.path(), &path)?;
         add_skill(
-            store,
+            &mut store,
             &name,
             Source::Git {
                 url: repo.clone(),
@@ -189,6 +195,23 @@ fn add_repo(
         )?;
     }
     Ok(())
+}
+
+/// Prompts for skill names or reports how to select them non-interactively.
+fn pick_skills(mut names: Vec<String>) -> Result<Vec<String>> {
+    names.sort_unstable();
+    names.dedup();
+    ensure!(
+        stdin().is_terminal() && stderr().is_terminal(),
+        "multiple skills found: {}; repeat --skill NAME or use --all",
+        names.join(", ")
+    );
+    Ok(MultiSelect::new("Select skills", names)
+        .without_filtering()
+        .with_help_message("Up/Down to move, Space to toggle, Enter to confirm, Esc to cancel")
+        .prompt_skippable()
+        .context("could not select repository skills")?
+        .unwrap_or_default())
 }
 
 /// Applies an add operation and reports how the skill became managed.
