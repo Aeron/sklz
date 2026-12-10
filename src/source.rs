@@ -213,19 +213,27 @@ fn github_skill_url(uri: &Uri) -> Option<(String, &str)> {
         return None;
     }
     let (owner, rest) = uri.path().strip_prefix('/')?.split_once('/')?;
-    let (repo, mut target) = rest.split_once('/')?;
-    if authority.eq_ignore_ascii_case("github.com") {
+    let (repo, target) = rest.split_once('/')?;
+    let (mut target, raw) = if authority.eq_ignore_ascii_case("github.com") {
         let (route, rest) = target.split_once('/')?;
-        if !matches!(route, "raw" | "blob") {
-            return None;
+        match route {
+            "raw" => (rest, true),
+            "blob" => (rest, false),
+            _ => return None,
         }
-        target = rest;
-    } else if !authority.eq_ignore_ascii_case("raw.githubusercontent.com") {
+    } else if authority.eq_ignore_ascii_case("raw.githubusercontent.com") {
+        (target, true)
+    } else {
         return None;
-    }
+    };
     if let Some(branch_target) = target.strip_prefix("refs/heads/") {
         target = branch_target;
-    } else if target.starts_with("refs/") {
+    } else if target.starts_with("refs/")
+        || raw
+            && target.split_once('/').is_some_and(|(reference, _)| {
+                reference.len() == 40 && reference.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    {
         return None;
     }
     if target.rsplit_once('/')?.1 != SKILL_FILE
@@ -403,6 +411,8 @@ mod tests {
         for url in [
             "https://github.com.example/cursor/plugins/raw/main/SKILL.md",
             "https://github.com/cursor/plugins/raw/refs/tags/v1/SKILL.md",
+            "https://github.com/cursor/plugins/raw/0123456789abcdef0123456789abcdef01234567/SKILL.md",
+            "https://raw.githubusercontent.com/cursor/plugins/0123456789abcdef0123456789abcdef01234567/SKILL.md",
             "https://github.com/cursor/plugins/raw/main/../SKILL.md",
             "https://github.com/cursor/plugins/raw/main/%2e%2e/SKILL.md",
             "https://github.com/cursor/plugins/raw/main/SKILL.md?token=example",
