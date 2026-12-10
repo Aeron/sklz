@@ -42,7 +42,7 @@ enum Command {
 /// Source and selection options for adding skills.
 #[derive(Args)]
 struct AddArgs {
-    /// GitHub owner/repo, Git URL, local Git path, or raw URL with --exact.
+    /// GitHub owner/repo, Git URL, local Git path, or SKILL.md URL with --exact.
     source: String,
     /// Selects every skill in the repository.
     #[arg(long, conflicts_with_all = ["skills", "exact"])]
@@ -50,7 +50,7 @@ struct AddArgs {
     /// Selects a skill by its exact frontmatter name; repeat for more names.
     #[arg(long = "skill", value_name = "NAME", conflicts_with = "exact")]
     skills: Vec<String>,
-    /// Downloads only the raw SKILL.md at the given HTTP(S) URL.
+    /// Installs a skill by its GitHub file URL or downloads a standalone raw SKILL.md.
     #[arg(long)]
     exact: bool,
     /// Registers existing unmanaged skills that match the source without replacing files.
@@ -94,6 +94,13 @@ fn add(store: &mut Store, args: AddArgs) -> Result<()> {
         InstallMode::Add
     };
     if args.exact {
+        if let Some((url, path, checkout)) = source::exact_git_skill(&args.source)? {
+            let dir = source::skill_dir(checkout.path(), &path)?;
+            let name = source::git_skill_name(&dir)?;
+            return add_skill(store, &name, Source::Git { url, path }, mode, |stage| {
+                source::copy_skill(&dir, stage, &name)
+            });
+        }
         let bytes = source::download(&args.source)?;
         let name = source::skill_name(&bytes).context("expected raw SKILL.md, not a web page")?;
         return add_skill(
@@ -160,7 +167,7 @@ fn add_repo(
             store,
             &name,
             Source::Git {
-                repo: repo.clone(),
+                url: repo.clone(),
                 path,
             },
             mode,
@@ -209,10 +216,10 @@ fn update(store: &mut Store, name: Option<String>) -> Result<()> {
                 entry.source.clone(),
                 InstallMode::Update,
                 |stage| match entry.source {
-                    Source::Git { repo, path } => {
+                    Source::Git { url, path } => {
                         let checkout = checkouts
-                            .entry(repo.clone())
-                            .or_insert_with(|| source::clone_repo(&repo));
+                            .entry(url.clone())
+                            .or_insert_with(|| source::clone_repo(&url));
                         let checkout = checkout
                             .as_ref()
                             .map_err(|error| anyhow::anyhow!("{error:#}"))?;

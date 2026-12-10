@@ -384,6 +384,63 @@ fn adopts_a_matching_git_skill_without_replacing_it() -> Result<()> {
 }
 
 #[test]
+fn tracks_the_directory_selected_by_an_exact_github_url() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let repo_url = "https://github.com/cursor/plugins.git";
+    let url = "https://github.com/cursor/plugins/raw/refs/heads/release/current/pstack/skills/unslop/SKILL.md";
+    let path = "pstack/skills/unslop";
+    let dir = repo.path().join(path);
+    git(repo.path(), &["init", "-b", "release/current"])?;
+    write_skill(repo.path(), "unslop", "Portable duplicate")?;
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("SKILL.md"), markdown("unslop", "Selected plugin"))?;
+    fs::write(dir.join("asset.bin"), [42])?;
+    commit(repo.path())?;
+
+    let run = |args: &[&str]| {
+        cli(home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", repo.path().join("no-config"))
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("url.{}.insteadOf", repo.path().display()),
+            )
+            .env("GIT_CONFIG_VALUE_0", repo_url)
+            .args(args)
+            .output()
+    };
+    assert_eq!(
+        success(run(&["add", "--exact", url])?),
+        "Installed unslop\n"
+    );
+    let installed = home.path().join(".agents/skills/unslop");
+    assert_eq!(
+        fs::read_to_string(installed.join("SKILL.md"))?,
+        markdown("unslop", "Selected plugin")
+    );
+    assert_eq!(fs::read(installed.join("asset.bin"))?, [42]);
+    let registry = home.path().join(".agents/sklz.toml");
+    let text = fs::read_to_string(&registry)?;
+    let parsed = toml::from_str::<toml::Value>(&text)?;
+    let source = parsed["skills"]["unslop"]["source"].as_table().unwrap();
+    assert_eq!(source.len(), 3);
+    assert_eq!(source["kind"].as_str(), Some("git"));
+    assert_eq!(source["url"].as_str(), Some(repo_url));
+    assert_eq!(source["path"].as_str(), Some(path));
+    assert_eq!(success(run(&["update"])?), "Unchanged unslop\n");
+
+    // Reading a legacy Git entry before writing the updated source
+    fs::write(&registry, text.replace("\nurl = ", "\nrepo = "))?;
+    fs::write(dir.join("asset.bin"), [99])?;
+    commit(repo.path())?;
+    assert_eq!(success(run(&["update"])?), "Updated unslop\n");
+    assert_eq!(fs::read(installed.join("asset.bin"))?, [99]);
+    Ok(())
+}
+
+#[test]
 fn downloads_and_updates_only_the_exact_file_without_git() -> Result<()> {
     let home = tempdir()?;
     let adopt_home = tempdir()?;

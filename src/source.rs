@@ -87,20 +87,26 @@ pub fn git_source(input: &str) -> Result<String> {
     if input.starts_with("ssh://") || input.starts_with("git@") && input.contains(':') {
         return Ok(input.to_owned());
     }
+    if let Some((owner, repo)) = input.split_once('/')
+        && let Some(url) = github_repo(owner, repo)
+    {
+        return Ok(url);
+    }
+    bail!("expected GitHub owner/repo, an HTTPS or SSH Git URL, or an explicit local Git path")
+}
+
+/// Builds a GitHub clone URL from valid repository slug parts.
+fn github_repo(owner: &str, repo: &str) -> Option<String> {
     let slug_part = |part: &str| {
         !matches!(part, "" | "." | "..")
             && part
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     };
-    if let Some((owner, repo)) = input.split_once('/')
-        && slug_part(owner)
-        && slug_part(repo.trim_end_matches(".git"))
-    {
+    (slug_part(owner) && slug_part(repo.trim_end_matches(".git"))).then(|| {
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
-        return Ok(format!("https://github.com/{owner}/{repo}.git"));
-    }
-    bail!("expected GitHub owner/repo, an HTTPS or SSH Git URL, or an explicit local Git path")
+        format!("https://github.com/{owner}/{repo}.git")
+    })
 }
 
 /// Clones the repository's default branch without history or submodules.
@@ -140,6 +146,65 @@ fn http_uri(url: &str) -> Result<Uri> {
         "expected an HTTP(S) URL without user info or a fragment"
     );
     Ok(uri)
+}
+
+/// Finds and checks out a skill link that follows the repository's default branch.
+pub fn exact_git_skill(url: &str) -> Result<Option<(String, PathBuf, TempDir)>> {
+    let uri = http_uri(url)?;
+    let Some((repo, target)) = github_skill_url(&uri) else {
+        return Ok(None);
+    };
+    let checkout = clone_repo(&repo)?;
+    let head = Command::new("git")
+        .current_dir(checkout.path())
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()?;
+    if !head.status.success() {
+        return Ok(None);
+    }
+
+    // Matching the entire branch name before interpreting the remaining slashes as a path
+    let file = std::str::from_utf8(&head.stdout)?
+        .trim_end_matches(['\r', '\n'])
+        .strip_prefix("refs/heads/")
+        .and_then(|branch| target.strip_prefix(branch))
+        .and_then(|rest| rest.strip_prefix('/'));
+    let Some(file) = file else { return Ok(None) };
+    let path = Path::new(file).parent().unwrap_or(Path::new("")).to_owned();
+    Ok(Some((repo, path, checkout)))
+}
+
+/// Parses a GitHub file link without guessing where a slash-delimited ref ends.
+fn github_skill_url(uri: &Uri) -> Option<(String, &str)> {
+    let authority = uri.authority()?.as_str();
+    if uri.scheme_str() != Some("https") || uri.query().is_some() {
+        return None;
+    }
+    let (owner, rest) = uri.path().strip_prefix('/')?.split_once('/')?;
+    let (repo, mut target) = rest.split_once('/')?;
+    if authority.eq_ignore_ascii_case("github.com") {
+        let (route, rest) = target.split_once('/')?;
+        if !matches!(route, "raw" | "blob") {
+            return None;
+        }
+        target = rest;
+    } else if !authority.eq_ignore_ascii_case("raw.githubusercontent.com") {
+        return None;
+    }
+    if let Some(branch_target) = target.strip_prefix("refs/heads/") {
+        target = branch_target;
+    } else if target.starts_with("refs/") {
+        return None;
+    }
+    if target.rsplit_once('/')?.1 != SKILL_FILE
+        || target.contains(['%', '\\', ':'])
+        || target
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+    Some((github_repo(owner, repo)?, target))
 }
 
 /// Fetches a raw skill manifest with a bounded request timeout.
@@ -220,15 +285,21 @@ pub fn skill_dir(repo: &Path, relative: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Copies a validated skill directory without Git metadata or symlinks.
-pub fn copy_skill(dir: &Path, destination: &Path, name: &str) -> Result<()> {
+/// Reads the frontmatter name of a Git skill without following a manifest symlink.
+pub fn git_skill_name(dir: &Path) -> Result<String> {
     let file = dir.join(SKILL_FILE);
     ensure!(
         fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file()),
-        "missing regular SKILL.md for {name}; it may have moved upstream"
+        "missing regular SKILL.md at {}; it may have moved upstream",
+        dir.display()
     );
+    skill_name(&fs::read(file)?)
+}
+
+/// Copies a validated skill directory without Git metadata or symlinks.
+pub fn copy_skill(dir: &Path, destination: &Path, name: &str) -> Result<()> {
     ensure!(
-        skill_name(&fs::read(file)?)? == name,
+        git_skill_name(dir)? == name,
         "upstream skill name changed from {name}"
     );
 
@@ -261,4 +332,42 @@ fn repo_files(
         .filter_entry(move |e| {
             Some(e.path()) != exclude && !e.file_name().eq_ignore_ascii_case(".git")
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognizes_github_skill_links() {
+        for url in [
+            "https://github.com/cursor/plugins/raw/refs/heads/main/pstack/skills/unslop/SKILL.md",
+            "https://github.com/cursor/plugins/blob/main/pstack/skills/unslop/SKILL.md",
+            "https://raw.githubusercontent.com/cursor/plugins/main/pstack/skills/unslop/SKILL.md",
+        ] {
+            let uri = http_uri(url).unwrap();
+            assert_eq!(
+                github_skill_url(&uri),
+                Some((
+                    "https://github.com/cursor/plugins.git".to_owned(),
+                    "main/pstack/skills/unslop/SKILL.md"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_other_urls_as_raw_downloads() {
+        for url in [
+            "https://github.com.example/cursor/plugins/raw/main/SKILL.md",
+            "https://github.com/cursor/plugins/raw/refs/tags/v1/SKILL.md",
+            "https://github.com/cursor/plugins/raw/main/../SKILL.md",
+            "https://github.com/cursor/plugins/raw/main/%2e%2e/SKILL.md",
+            "https://github.com/cursor/plugins/raw/main/SKILL.md?token=example",
+            "https://github.com/cursor/plugins/raw/main/other.md",
+        ] {
+            let uri = http_uri(url).unwrap();
+            assert!(github_skill_url(&uri).is_none(), "{url}");
+        }
+    }
 }

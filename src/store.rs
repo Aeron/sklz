@@ -18,7 +18,8 @@ pub enum Source {
     /// Skill directory in a Git repository.
     Git {
         /// Normalized repository URL or absolute local path.
-        repo: String,
+        #[serde(alias = "repo")]
+        url: String,
         /// Skill directory relative to the checkout root.
         path: PathBuf,
     },
