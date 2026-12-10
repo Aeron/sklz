@@ -75,6 +75,14 @@ impl Registry {
     }
 }
 
+/// Reads managed names in order without locking the registry.
+pub fn managed_skill_names(home: &Path) -> Result<Vec<String>> {
+    Ok(Registry::load(&home.join(".agents"))?
+        .skills
+        .into_keys()
+        .collect())
+}
+
 /// Reads installed directory names and their registry membership in name order.
 pub fn installed_skills(home: &Path) -> Result<Vec<(OsString, bool)>> {
     let root = home.join(".agents");

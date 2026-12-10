@@ -145,7 +145,16 @@ fn remove_deletes_a_managed_directory_and_clears_stale_entries() -> Result<()> {
             .output()?,
     );
 
-    failure(cli(home.path()).arg("remove").output()?);
+    let registry = home.path().join(".agents/sklz.toml");
+    let before = fs::read(&registry)?;
+    for command in ["remove", "rm"] {
+        let stderr = failure(cli(home.path()).arg(command).output()?);
+        assert!(stderr.contains("skill selection requires a terminal; pass a skill name instead"));
+    }
+    assert_eq!(fs::read(registry)?, before);
+    assert!(skills.join("alpha/SKILL.md").is_file());
+    assert!(skills.join("beta/SKILL.md").is_file());
+
     assert_eq!(
         success(cli(home.path()).args(["remove", "alpha"]).output()?),
         "Removed alpha\n"

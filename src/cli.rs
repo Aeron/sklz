@@ -35,14 +35,15 @@ enum Command {
     /// Lists installed skills and whether sklz manages them.
     #[command(visible_alias = "ls")]
     List,
-    /// Removes one managed skill.
+    /// Removes managed skills.
     ///
     /// Leaves locally edited skills and unmanaged directories untouched.
     /// If the directory is already missing, removes only the registry entry.
+    /// When removing multiple skills, an error leaves earlier removals in place.
     #[command(visible_alias = "rm")]
     Remove {
-        /// Exact name of the managed skill.
-        name: String,
+        /// Exact name of the managed skill. Omit to select skills in a terminal.
+        name: Option<String>,
     },
     /// Updates one managed skill, or all managed skills if no name is given.
     Update {
@@ -80,11 +81,7 @@ pub(crate) fn run() -> Result<()> {
     match command {
         Command::Add(args) => add(&home, args),
         Command::List => list(&home),
-        Command::Remove { name } => {
-            Store::open(&home)?.remove(&name)?;
-            println!("Removed {name}");
-            Ok(())
-        }
+        Command::Remove { name } => remove(&home, name),
         Command::Update { name } => update(&mut Store::open(&home)?, name),
     }
 }
@@ -154,7 +151,7 @@ fn add_repo(
     let found = source::discover(checkout.path(), &requested)?;
     ensure!(!found.is_empty(), "no valid SKILL.md files found");
     if !all && requested.is_empty() && found.len() > 1 {
-        requested = pick_skills(
+        requested = pick_repo_skills(
             home,
             found.iter().map(|(name, _)| name.clone()).collect(),
             mode,
@@ -202,8 +199,8 @@ fn add_repo(
     Ok(())
 }
 
-/// Prompts for skill names or reports how to select them non-interactively.
-fn pick_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> Result<Vec<String>> {
+/// Prompts for repository skills or reports how to select them non-interactively.
+fn pick_repo_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> Result<Vec<String>> {
     names.sort_unstable();
     names.dedup();
     ensure!(
@@ -220,7 +217,25 @@ fn pick_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> Result
             eprintln!("  [*] {name}");
         }
     }
-    if available.is_empty() {
+    pick_skills("Select skills", available)
+}
+
+/// Prompts for managed skill names before opening the store for changes.
+fn pick_managed_skills(home: &Path, message: &str) -> Result<Vec<String>> {
+    ensure!(
+        stdin().is_terminal() && stderr().is_terminal(),
+        "skill selection requires a terminal; pass a skill name instead"
+    );
+    let names = store::managed_skill_names(home)?;
+    if names.is_empty() {
+        println!("No managed skills");
+    }
+    pick_skills(message, names)
+}
+
+/// Prompts with a list of skills and the shared key hints.
+fn pick_skills(message: &str, names: Vec<String>) -> Result<Vec<String>> {
+    if names.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -236,14 +251,14 @@ fn pick_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> Result
     let help = format!(
         "{key}↑/↓{reset} move • {key}space{reset} toggle • {key}enter{reset} confirm • {key}esc{reset} cancel"
     );
-    let prompt = MultiSelect::new("Select skills", available);
+    let prompt = MultiSelect::new(message, names);
     let render = prompt.render_config.with_help_message(StyleSheet::empty());
     Ok(prompt
         .without_filtering()
         .with_render_config(render)
         .with_help_message(&help)
         .prompt_skippable()
-        .context("could not select repository skills")?
+        .context("could not select skills")?
         .unwrap_or_default())
 }
 
@@ -276,6 +291,23 @@ fn add_skill(
         "Installed"
     };
     println!("{action} {name}");
+    Ok(())
+}
+
+/// Removes explicitly named or interactively selected managed skills.
+fn remove(home: &Path, name: Option<String>) -> Result<()> {
+    let names = match name {
+        Some(name) => vec![name],
+        None => pick_managed_skills(home, "Select skills to remove")?,
+    };
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut store = Store::open(home)?;
+    for name in names {
+        store.remove(&name)?;
+        println!("Removed {name}");
+    }
     Ok(())
 }
 
