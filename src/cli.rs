@@ -2,7 +2,7 @@
 
 use crate::{
     source,
-    store::{self, InstallMode, Source, Store},
+    store::{self, Entry, InstallMode, Source, Store},
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -115,18 +115,21 @@ fn add(home: &Path, args: AddArgs) -> Result<()> {
         InstallMode::Add
     };
     if args.exact {
-        let store = &mut Store::open(home)?;
         if let Some((url, path, checkout)) = source::exact_git_skill(&args.source)? {
             let dir = source::skill_dir(checkout.path(), &path)?;
             let name = source::git_skill_name(&dir)?;
-            return add_skill(store, &name, Source::Git { url, path }, mode, |stage| {
-                source::copy_skill(&dir, stage, &name)
-            });
+            return add_skill(
+                &mut Store::open(home)?,
+                &name,
+                Source::Git { url, path },
+                mode,
+                |stage| source::copy_skill(&dir, stage, &name),
+            );
         }
         let bytes = source::download(&args.source)?;
         let name = source::skill_name(&bytes).context("expected raw SKILL.md, not a web page")?;
         return add_skill(
-            store,
+            &mut Store::open(home)?,
             &name,
             Source::Exact { url: args.source },
             mode,
@@ -327,14 +330,17 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
         name.map(|name| vec![name])
     };
 
-    let store = &mut Store::open(home)?;
-    let mut skills = store.registry.skills.clone();
-    if let Some(names) = selected {
-        for name in &names {
-            store.ensure_target(name, InstallMode::Update)?;
+    // Taking a snapshot without holding the lock during fetches
+    let skills = {
+        let mut store = Store::open(home)?;
+        if let Some(names) = selected {
+            for name in &names {
+                store.ensure_target(name, InstallMode::Update)?;
+            }
+            store.registry.skills.retain(|key, _| names.contains(key));
         }
-        skills.retain(|key, _| names.contains(key));
-    }
+        store.registry.skills
+    };
     if skills.is_empty() {
         println!("No managed skills");
         return Ok(());
@@ -343,34 +349,31 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
     let mut checkouts = HashMap::<String, Result<TempDir>>::new();
     let mut failed = 0;
     for (name, entry) in skills {
-        let result =
-            store.install(
-                &name,
-                entry.source.clone(),
-                InstallMode::Update,
-                |stage| match entry.source {
-                    Source::Git { url, path } => {
-                        let checkout = checkouts
-                            .entry(url.clone())
-                            .or_insert_with(|| source::clone_repo(&url));
-                        let checkout = checkout
-                            .as_ref()
-                            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
-                        let dir = source::skill_dir(checkout.path(), &path)?;
-                        source::copy_skill(&dir, stage, &name)
-                    }
-                    Source::Exact { url } => {
-                        let bytes = source::download(&url)?;
-                        let actual = source::skill_name(&bytes)?;
-                        ensure!(
-                            actual == name,
-                            "upstream skill name changed from {name} to {actual}"
-                        );
-                        fs::write(stage.join(source::SKILL_FILE), bytes)?;
-                        Ok(())
-                    }
-                },
-            );
+        let result = (|| match &entry.source {
+            Source::Git { url, path } => {
+                let checkout = checkouts
+                    .entry(url.clone())
+                    .or_insert_with(|| source::clone_repo(url))
+                    .as_ref()
+                    .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                let dir = source::skill_dir(checkout.path(), path)?;
+                apply_update(home, &name, &entry, |stage| {
+                    source::copy_skill(&dir, stage, &name)
+                })
+            }
+            Source::Exact { url } => {
+                let bytes = source::download(url)?;
+                let actual = source::skill_name(&bytes)?;
+                ensure!(
+                    actual == name,
+                    "upstream skill name changed from {name} to {actual}"
+                );
+                apply_update(home, &name, &entry, |stage| {
+                    fs::write(stage.join(source::SKILL_FILE), bytes)?;
+                    Ok(())
+                })
+            }
+        })();
         match result {
             Ok(true) => println!("Updated {name}"),
             Ok(false) => println!("Unchanged {name}"),
@@ -382,6 +385,21 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
     }
     ensure!(failed == 0, "{failed} skill update(s) failed");
     Ok(())
+}
+
+/// Applies a fetched update only if its registry entry still matches the snapshot.
+fn apply_update(
+    home: &Path,
+    name: &str,
+    entry: &Entry,
+    stage_files: impl FnOnce(&Path) -> Result<()>,
+) -> Result<bool> {
+    let mut store = Store::open(home)?;
+    ensure!(
+        store.registry.skills.get(name) == Some(entry),
+        "registry entry changed while fetching; retry the update"
+    );
+    store.install(name, entry.source.clone(), InstallMode::Update, stage_files)
 }
 
 #[cfg(test)]

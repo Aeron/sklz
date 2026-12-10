@@ -12,7 +12,7 @@ use tempfile::{NamedTempFile, TempDir};
 use walkdir::WalkDir;
 
 /// Location used to fetch a skill again.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Source {
     /// Skill directory in a Git repository.
@@ -42,7 +42,7 @@ pub enum InstallMode {
 }
 
 /// Source and verified fingerprint of a managed skill.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Entry {
     /// Upstream location for future updates.
     pub source: Source,

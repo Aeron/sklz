@@ -4,9 +4,11 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Seek};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use ureq::http::Uri;
 use walkdir::WalkDir;
@@ -113,7 +115,9 @@ fn github_repo(owner: &str, repo: &str) -> Option<String> {
 pub fn clone_repo(repo: &str) -> Result<TempDir> {
     let repo = git_source(repo)?;
     let checkout = tempfile::tempdir()?;
-    let output = Command::new("git")
+    // Capturing stderr without a pipe that a Git helper could hold open
+    let mut errors = tempfile::tempfile()?;
+    let mut child = Command::new("git")
         .args([
             "clone",
             "--depth=1",
@@ -124,14 +128,42 @@ pub fn clone_repo(repo: &str) -> Result<TempDir> {
         ])
         .arg(checkout.path())
         .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors.try_clone()?)
+        .spawn()
         .context("could not run git; repository sources require git on PATH")?;
-    ensure!(
-        output.status.success(),
-        "git clone failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
+    if !wait_for_clone(&mut child, Duration::from_secs(120))?.success() {
+        errors.rewind()?;
+        let mut stderr = Vec::new();
+        errors.read_to_end(&mut stderr)?;
+        bail!(
+            "git clone failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
     Ok(checkout)
+}
+
+/// Waits for Git until the deadline, then kills and reaps the clone process.
+fn wait_for_clone(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if let Err(error) = child.kill()
+                && child.try_wait()?.is_none()
+            {
+                return Err(error).context("stopping timed-out git clone");
+            }
+            child.wait()?;
+            bail!("git clone timed out after {timeout:?}");
+        }
+        thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
 }
 
 /// Parses an HTTP(S) URL without user info or a fragment.
@@ -337,6 +369,16 @@ fn repo_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stops_a_stalled_git_child() -> Result<()> {
+        let mut child = Command::new("sleep").arg("10").spawn()?;
+        let error = wait_for_clone(&mut child, Duration::from_millis(20)).unwrap_err();
+        assert!(error.to_string().contains("git clone timed out"));
+        assert!(child.try_wait()?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn recognizes_github_skill_links() {

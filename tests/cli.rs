@@ -570,9 +570,12 @@ fn downloads_and_updates_only_the_exact_file_without_git() -> Result<()> {
         body.clone(),
         "<html>Not markdown</html>".to_owned(),
         markdown("other", "Renamed"),
+        markdown("alpha", "Stale after removal"),
     ];
+    let server_home = home.path().to_owned();
+    let last = responses.len() - 1;
     let server = thread::spawn(move || -> Result<()> {
-        for body in responses {
+        for (index, body) in responses.into_iter().enumerate() {
             let (mut socket, _) = listener.accept()?;
             let mut request = BufReader::new(&mut socket);
             let mut line = String::new();
@@ -583,6 +586,15 @@ fn downloads_and_updates_only_the_exact_file_without_git() -> Result<()> {
                 if request.read_line(&mut line)? == 0 || line == "\r\n" {
                     break;
                 }
+            }
+            if index == 0 {
+                assert!(!server_home.join(".agents/sklz.lock").exists());
+            }
+            if index == last {
+                assert_eq!(
+                    success(cli(&server_home).args(["remove", "alpha"]).output()?),
+                    "Removed alpha\n"
+                );
             }
             write!(
                 socket,
@@ -626,6 +638,8 @@ fn downloads_and_updates_only_the_exact_file_without_git() -> Result<()> {
     assert!(failure(run(&["update"])?).contains("missing YAML frontmatter"));
     assert!(failure(run(&["update"])?).contains("upstream skill name changed"));
     assert_eq!(fs::read_to_string(installed.join("SKILL.md"))?, body);
+    assert!(failure(run(&["update"])?).contains("registry entry changed while fetching"));
+    assert!(!installed.exists());
     server.join().unwrap()?;
     Ok(())
 }
