@@ -45,10 +45,13 @@ enum Command {
         /// Exact name of the managed skill. Omit to select skills in a terminal.
         name: Option<String>,
     },
-    /// Updates one managed skill, or all managed skills if no name is given.
+    /// Updates managed skills. With no arguments, updates all of them.
     Update {
         /// Name of the managed skill.
         name: Option<String>,
+        /// Selects which managed skills to update in a terminal.
+        #[arg(long, conflicts_with = "name")]
+        select: bool,
     },
 }
 
@@ -82,7 +85,7 @@ pub(crate) fn run() -> Result<()> {
         Command::Add(args) => add(&home, args),
         Command::List => list(&home),
         Command::Remove { name } => remove(&home, name),
-        Command::Update { name } => update(&mut Store::open(&home)?, name),
+        Command::Update { name, select } => update(&home, name, select),
     }
 }
 
@@ -312,11 +315,24 @@ fn remove(home: &Path, name: Option<String>) -> Result<()> {
 }
 
 /// Updates selected registry entries, sharing one checkout per repository.
-fn update(store: &mut Store, name: Option<String>) -> Result<()> {
+fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
+    let selected = if select {
+        let names = pick_managed_skills(home, "Select skills to update")?;
+        if names.is_empty() {
+            return Ok(());
+        }
+        Some(names)
+    } else {
+        name.map(|name| vec![name])
+    };
+
+    let store = &mut Store::open(home)?;
     let mut skills = store.registry.skills.clone();
-    if let Some(name) = name {
-        store.ensure_target(&name, InstallMode::Update)?;
-        skills.retain(|key, _| key == &name);
+    if let Some(names) = selected {
+        for name in &names {
+            store.ensure_target(name, InstallMode::Update)?;
+        }
+        skills.retain(|key, _| names.contains(key));
     }
     if skills.is_empty() {
         println!("No managed skills");

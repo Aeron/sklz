@@ -292,6 +292,18 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     fs::write(alpha.join("replacement.txt"), "New asset")?;
     write_skill(repo.path(), "beta", "Remote beta")?;
     commit(repo.path())?;
+
+    let stderr = failure(cli(home.path()).args(["update", "--select"]).output()?);
+    assert!(stderr.contains("skill selection requires a terminal; pass a skill name instead"));
+    let stderr = failure(
+        cli(home.path())
+            .args(["update", "alpha", "--select"])
+            .output()?,
+    );
+    assert!(stderr.contains("cannot be used with"));
+    assert_eq!(fs::read(&registry)?, original_registry);
+    assert!(skills.join("alpha/asset.bin").is_file());
+
     success(cli(home.path()).args(["update", "alpha"]).output()?);
     assert!(!skills.join("alpha/asset.bin").exists());
     assert_eq!(
