@@ -144,8 +144,19 @@ impl Store {
             .open(root.join("sklz.lock"))?;
         lock.try_lock()
             .context("could not lock sklz state; another command may be running")?;
+        let pending = root.join(PENDING_DIR);
+        let registry = if path_present(&pending)? {
+            recover_pending(&root, &pending).with_context(|| {
+                format!(
+                    "interrupted skill change; recovery files in {}",
+                    pending.display()
+                )
+            })?
+        } else {
+            Registry::load(&root)?
+        };
         Ok(Self {
-            registry: Registry::load(&root)?,
+            registry,
             root,
             _lock: lock,
         })
@@ -236,10 +247,17 @@ impl Store {
         } else {
             fs::create_dir_all(skills)?;
             change_skill(
+                &self.root,
                 stage,
-                &destination,
-                Some(&staged),
-                mode == InstallMode::Update,
+                PendingChange {
+                    name: name.to_owned(),
+                    before: self
+                        .registry
+                        .skills
+                        .get(name)
+                        .map(|entry| entry.digest.clone()),
+                    after: Some(next.skills[name].digest.clone()),
+                },
                 publish_registry,
             )?;
         }
@@ -283,7 +301,16 @@ impl Store {
         next.skills.remove(name);
         let publish_registry = self.stage_registry(&next)?;
         if let Some(stage) = stage {
-            change_skill(stage, &destination, None, true, publish_registry)?;
+            change_skill(
+                &self.root,
+                stage,
+                PendingChange {
+                    name: name.to_owned(),
+                    before: Some(entry.digest.clone()),
+                    after: None,
+                },
+                publish_registry,
+            )?;
         } else {
             publish_registry()?;
         }
@@ -304,47 +331,167 @@ impl Store {
     }
 }
 
-/// Replaces or removes skill files and rolls back if the registry cannot be committed.
-fn change_skill(
-    stage: TempDir,
-    destination: &Path,
-    replacement: Option<&Path>,
-    had_previous: bool,
-    publish_registry: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let backup = stage.path().join("previous");
-    if had_previous {
-        fs::rename(destination, &backup).context("backing up the installed skill")?;
+/// Location of the one active file transaction under the store lock.
+const PENDING_DIR: &str = ".sklz-pending";
+
+/// Registry fingerprints before and after a change to an installed directory.
+#[derive(Deserialize, Serialize)]
+struct PendingChange {
+    name: String,
+    before: Option<String>,
+    after: Option<String>,
+}
+
+impl PendingChange {
+    /// Publishes the journal and its stage together before moving installed files.
+    fn begin(&self, stage: &Path, pending: &Path) -> Result<()> {
+        let mut journal = File::create(stage.join("change.toml"))?;
+        journal.write_all(toml::to_string(self)?.as_bytes())?;
+        journal.sync_all()?;
+        drop(journal);
+        fs::rename(stage, pending).context("recording the pending skill change")
     }
 
-    let mut published = None;
+    /// Restores the original layout without discarding any edits in the backup.
+    fn rollback(&self, pending: &Path, destination: &Path) -> Result<()> {
+        let backup = pending.join("previous");
+        let staged = pending.join("skill");
+        let before = self.before.is_some();
+        let after = self.after.is_some();
+        let layout = skill_layout(pending, destination)?;
+        if layout == (false, after, before) {
+            return Ok(());
+        }
+        let published = layout == (before, false, after);
+        ensure!(
+            published || layout == (before, after, false),
+            "unexpected files for pending change to {}",
+            self.name
+        );
+
+        // Checking the published replacement before moving it out of the way
+        if let Some(expected) = &self.after
+            && published
+        {
+            ensure!(
+                fingerprint(destination)? == *expected,
+                "replacement for {} has local edits",
+                self.name
+            );
+            fs::rename(destination, staged)?;
+        }
+        if before {
+            fs::rename(backup, destination)?;
+        }
+        Ok(())
+    }
+}
+
+/// Reports whether a path is occupied, including by a dangling symlink.
+fn path_present(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
+    }
+}
+
+/// Checks which of the backup, staged replacement, and installed paths exist.
+fn skill_layout(pending: &Path, destination: &Path) -> Result<(bool, bool, bool)> {
+    Ok((
+        path_present(&pending.join("previous"))?,
+        path_present(&pending.join("skill"))?,
+        path_present(destination)?,
+    ))
+}
+
+/// Finishes a committed change or rolls back an uncommitted one.
+fn recover_pending(root: &Path, pending: &Path) -> Result<Registry> {
+    ensure!(
+        pending.symlink_metadata()?.is_dir(),
+        "invalid transaction directory"
+    );
+    let change: PendingChange = toml::from_str(&fs::read_to_string(pending.join("change.toml"))?)?;
+    validate_name(&change.name)?;
+    ensure!(
+        change.before != change.after,
+        "invalid transaction fingerprints"
+    );
+    let registry = Registry::load(root)?;
+    let current = registry.skills.get(&change.name).map(|entry| &entry.digest);
+    let destination = root.join("skills").join(&change.name);
+    if current == change.after.as_ref() {
+        ensure!(
+            skill_layout(pending, &destination)?
+                == (change.before.is_some(), false, change.after.is_some()),
+            "unexpected files for committed change to {}",
+            change.name
+        );
+    } else {
+        ensure!(
+            current == change.before.as_ref(),
+            "registry changed for {}",
+            change.name
+        );
+        change.rollback(pending, &destination)?;
+    }
+
+    // Taking the journal out of service before deleting any recovery files
+    let trash = tempfile::tempdir_in(root)?;
+    fs::rename(pending, trash.path().join("finished"))?;
+    Ok(registry)
+}
+
+/// Replaces or removes skill files and rolls back if the registry cannot be committed.
+fn change_skill(
+    root: &Path,
+    stage: TempDir,
+    change: PendingChange,
+    publish_registry: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let pending = root.join(PENDING_DIR);
+    change.begin(stage.path(), &pending)?;
+    let destination = root.join("skills").join(&change.name);
     let result = (|| -> Result<()> {
-        if let Some(staged) = replacement {
-            fs::rename(staged, destination).context("publishing the staged skill")?;
-            published = Some(staged);
+        if let Some(expected) = &change.before {
+            let backup = pending.join("previous");
+            fs::rename(&destination, &backup).context("backing up the installed skill")?;
+
+            // Catching saves before the move; the store lock cannot coordinate open file handles
+            let actual = fingerprint(&backup)
+                .with_context(|| format!("cannot verify backup of {}", change.name))?;
+            ensure!(
+                actual == *expected,
+                "{} has local edits; left untouched",
+                change.name
+            );
+        }
+        if change.after.is_some() {
+            ensure!(
+                !path_present(&destination)?,
+                "{} appeared during installation",
+                destination.display()
+            );
+            fs::rename(pending.join("skill"), &destination)
+                .context("publishing the staged skill")?;
         }
         publish_registry()
     })();
-    if let Err(error) = result {
-        let restored = (|| -> io::Result<()> {
-            if let Some(staged) = published {
-                fs::rename(destination, staged)?;
-            }
-            if had_previous {
-                fs::rename(&backup, destination)?;
-            }
-            Ok(())
-        })();
-        if let Err(restore_error) = restored {
-            let stage = stage.keep();
-            bail!(
-                "{error:#}; rollback failed: {restore_error}; recovery files in {}",
-                stage.display()
-            );
-        }
-        return Err(error);
+    if let Err(error) = &result
+        && let Err(restore_error) = change.rollback(&pending, &destination)
+    {
+        bail!(
+            "{error:#}; rollback failed: {restore_error:#}; recovery files in {}",
+            pending.display()
+        );
     }
-    Ok(())
+    fs::rename(&pending, stage.path()).with_context(|| {
+        format!(
+            "could not clear transaction; recovery files in {}",
+            pending.display()
+        )
+    })?;
+    result
 }
 
 /// Hashes paths, file kinds, contents, and Unix executable bits in stable order.
@@ -386,6 +533,100 @@ fn fingerprint(dir: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn update_fixture() -> Result<(TempDir, Store, TempDir, PendingChange, Registry)> {
+        let home = tempfile::tempdir()?;
+        let mut store = Store::open(home.path())?;
+        let source = Source::Exact {
+            url: "https://example.test/SKILL.md".to_owned(),
+        };
+        store.install("alpha", source, InstallMode::Add, |stage| {
+            fs::write(stage.join(SKILL_FILE), b"original")?;
+            Ok(())
+        })?;
+        let stage = tempfile::tempdir_in(&store.root)?;
+        let staged = stage.path().join("skill");
+        fs::create_dir(&staged)?;
+        fs::write(staged.join(SKILL_FILE), b"replacement")?;
+        let mut next = store.registry.clone();
+        let digest = fingerprint(&staged)?;
+        next.skills.get_mut("alpha").unwrap().digest = digest.clone();
+        let change = PendingChange {
+            name: "alpha".to_owned(),
+            before: Some(store.registry.skills["alpha"].digest.clone()),
+            after: Some(digest),
+        };
+        Ok((home, store, stage, change, next))
+    }
+
+    #[test]
+    fn recovers_interrupted_changes_at_rename_boundaries() -> Result<()> {
+        for cut in ["journal", "backup", "replacement", "registry", "edited"] {
+            let (home, store, stage, change, next) = update_fixture()?;
+            let pending = store.root.join(PENDING_DIR);
+            let destination = store.root.join("skills/alpha");
+            let installed = destination.join(SKILL_FILE);
+            change.begin(stage.path(), &pending)?;
+            if cut != "journal" {
+                fs::rename(&destination, pending.join("previous"))?;
+            }
+            if matches!(cut, "replacement" | "registry" | "edited") {
+                fs::rename(pending.join("skill"), &destination)?;
+            }
+            if cut == "registry" {
+                store.stage_registry(&next)?()?;
+            }
+            if cut == "edited" {
+                fs::write(&installed, b"local edit")?;
+            }
+            drop(store);
+
+            if cut == "edited" {
+                let error = Store::open(home.path()).err().unwrap();
+                assert!(error.to_string().contains(&pending.display().to_string()));
+                assert_eq!(fs::read(installed)?, b"local edit");
+                assert_eq!(
+                    fs::read(pending.join("previous").join(SKILL_FILE))?,
+                    b"original"
+                );
+                continue;
+            }
+            let store = Store::open(home.path())?;
+            let (contents, digest) = if cut == "registry" {
+                (b"replacement".as_slice(), change.after.unwrap())
+            } else {
+                (b"original".as_slice(), change.before.unwrap())
+            };
+            assert_eq!(fs::read(installed)?, contents, "{cut}");
+            assert_eq!(store.registry.skills["alpha"].digest, digest, "{cut}");
+            assert!(!pending.exists(), "{cut}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_edits_saved_after_staging_the_registry() -> Result<()> {
+        for remove in [false, true] {
+            let (_home, store, stage, mut change, mut next) = update_fixture()?;
+            if remove {
+                change.after = None;
+                next.skills.remove("alpha");
+                fs::remove_dir_all(stage.path().join("skill"))?;
+            }
+            let publish = store.stage_registry(&next)?;
+            let installed = store.root.join("skills/alpha").join(SKILL_FILE);
+            fs::write(&installed, b"local save")?;
+            let error = change_skill(&store.root, stage, change, publish).unwrap_err();
+            assert!(error.to_string().contains("has local edits"));
+            assert_eq!(fs::read(installed)?, b"local save");
+            assert_eq!(
+                Registry::load(&store.root)?.skills["alpha"].digest,
+                store.registry.skills["alpha"].digest
+            );
+            assert!(!store.root.join(PENDING_DIR).exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn restores_previous_skill_if_registry_publish_fails() -> Result<()> {

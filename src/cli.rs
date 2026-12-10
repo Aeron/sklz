@@ -19,7 +19,8 @@ use tempfile::TempDir;
 #[command(
     version,
     about = "Manage skills in ~/.agents/skills",
-    arg_required_else_help = true
+    arg_required_else_help = true,
+    after_long_help = "The store lock coordinates sklz commands only. It cannot protect edits made through open file handles during update or remove."
 )]
 struct Cli {
     /// Operation requested by the caller.
