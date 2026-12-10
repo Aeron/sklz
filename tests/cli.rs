@@ -220,6 +220,34 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
 }
 
 #[test]
+fn keeps_agent_only_skills_and_rejects_non_hidden_duplicates() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(&repo.path().join(".agents"), "agent-only", "Agent only")?;
+    write_skill(repo.path(), "alpha", "Portable skill")?;
+    let duplicate = repo.path().join("SKILL.md");
+    fs::write(&duplicate, markdown("alpha", "Duplicate"))?;
+    commit(repo.path())?;
+
+    let add_all = || {
+        cli(home.path())
+            .arg("add")
+            .arg(repo.path())
+            .arg("--all")
+            .output()
+    };
+    assert!(failure(add_all()?).contains("multiple SKILL.md files named alpha"));
+    fs::remove_file(duplicate)?;
+    commit(repo.path())?;
+    assert_eq!(
+        success(add_all()?),
+        "Installed agent-only\nInstalled alpha\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn preserves_unmanaged_destinations_and_rejects_source_symlinks() -> Result<()> {
     let repo = tempdir()?;
     let home = tempdir()?;
@@ -272,7 +300,10 @@ fn adopts_a_matching_git_skill_without_replacing_it() -> Result<()> {
     let manifest = markdown("alpha", "Original");
     git(repo.path(), &["init", "-b", "trunk"])?;
     write_skill(repo.path(), "alpha", "Original")?;
-    write_skill(repo.path(), "beta", "Other skill")?;
+    write_skill(repo.path(), "alpha-extra", "Other skill")?;
+    let mirror = repo.path().join(".openclaw/skills/alpha");
+    fs::create_dir_all(&mirror)?;
+    fs::write(mirror.join("SKILL.md"), markdown("alpha", "Agent variant"))?;
     fs::write(repo.path().join("skills/group/alpha/asset.bin"), [42])?;
     commit(repo.path())?;
 
@@ -298,7 +329,7 @@ fn adopts_a_matching_git_skill_without_replacing_it() -> Result<()> {
         fs::metadata(&skill_file)?.ino()
     };
     assert!(success(adopt()?).contains("Adopted alpha"));
-    assert!(!installed.with_file_name("beta").exists());
+    assert!(!installed.with_file_name("alpha-extra").exists());
     assert_eq!(fs::read_to_string(&skill_file)?, manifest);
     #[cfg(unix)]
     {

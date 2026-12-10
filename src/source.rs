@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -167,6 +168,20 @@ pub fn discover(repo: &Path) -> Result<Vec<(String, PathBuf)>> {
             Err(error) => eprintln!("Skipping {}: {error:#}", path.display()),
         }
     }
+
+    // Preferring portable skills over mirrored copies in hidden agent directories
+    let portable_names: HashSet<_> = skills
+        .iter()
+        .filter(|(_, path)| path.starts_with("skills"))
+        .map(|(name, _)| name.clone())
+        .collect();
+    skills.retain(|(name, path)| {
+        let hidden = path
+            .iter()
+            .next()
+            .is_some_and(|part| part.as_encoded_bytes().starts_with(b"."));
+        !hidden || !portable_names.contains(name)
+    });
     Ok(skills)
 }
 
