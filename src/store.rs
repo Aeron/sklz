@@ -113,9 +113,10 @@ pub fn installed_skills(home: &Path) -> Result<Vec<(OsString, bool)>> {
                     error.kind(),
                     io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
                 ) => {}
-            Err(error) => {
-                return Err(error).with_context(|| format!("checking {}", manifest.display()));
-            }
+            Err(error) => eprintln!(
+                "Skipping {}: {error}",
+                manifest.to_string_lossy().escape_debug()
+            ),
         }
     }
     skills.sort_unstable();

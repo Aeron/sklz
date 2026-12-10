@@ -121,10 +121,17 @@ fn lists_installed_skills_by_name_and_registry_membership() -> Result<()> {
         use std::os::unix::fs::symlink;
         symlink(&local, skills.join("linked"))?;
         symlink(skills.join("missing"), skills.join("broken"))?;
+        symlink("looped", skills.join("looped"))?;
         format!("{expected}linked (unmanaged)\n")
     };
     for command in ["list", "ls"] {
-        assert_eq!(success(cli(home.path()).arg(command).output()?), expected);
+        let output = cli(home.path()).arg(command).output()?;
+        #[cfg(unix)]
+        {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("Skipping") && stderr.contains("looped/SKILL.md"));
+        }
+        assert_eq!(success(output), expected);
     }
     Ok(())
 }
