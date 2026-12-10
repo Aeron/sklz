@@ -2,7 +2,7 @@
 
 use crate::{
     source,
-    store::{InstallMode, Source, Store},
+    store::{self, InstallMode, Source, Store},
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -15,7 +15,7 @@ use tempfile::TempDir;
 #[derive(Parser)]
 #[command(
     version,
-    about = "Add and update skills in ~/.agents/skills",
+    about = "Manage skills in ~/.agents/skills",
     arg_required_else_help = true
 )]
 struct Cli {
@@ -29,6 +29,9 @@ struct Cli {
 enum Command {
     /// Installs skills from Git or a raw SKILL.md URL.
     Add(AddArgs),
+    /// Lists installed skills and whether sklz manages them.
+    #[command(visible_alias = "ls")]
+    List,
     /// Updates one managed skill, or all managed skills if no name is given.
     Update {
         /// Name of the managed skill.
@@ -55,15 +58,32 @@ struct AddArgs {
     adopt: bool,
 }
 
-/// Opens the global store and dispatches the requested operation.
+/// Dispatches the requested operation against the global skills directory.
 pub(crate) fn run() -> Result<()> {
     let Cli { command } = Cli::parse();
     let home = std::env::home_dir().context("could not find your home directory")?;
-    let mut store = Store::open(&home)?;
     match command {
-        Command::Add(args) => add(&mut store, args),
-        Command::Update { name } => update(&mut store, name),
+        Command::Add(args) => add(&mut Store::open(&home)?, args),
+        Command::List => list(&home),
+        Command::Update { name } => update(&mut Store::open(&home)?, name),
     }
+}
+
+/// Prints installed skill names with their management status.
+fn list(home: &Path) -> Result<()> {
+    let skills = store::installed_skills(home)?;
+    if skills.is_empty() {
+        println!("No installed skills");
+    }
+    for (name, managed) in skills {
+        let status = if managed {
+            "managed by sklz"
+        } else {
+            "unmanaged"
+        };
+        println!("{} ({status})", name.to_string_lossy().escape_debug());
+    }
+    Ok(())
 }
 
 /// Adds or adopts the requested skills from Git or a raw URL.

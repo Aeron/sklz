@@ -1,9 +1,10 @@
 //! Tracks installed skills and protects local files during changes.
 
-use crate::source::validate_name;
+use crate::source::{SKILL_FILE, validate_name};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -55,6 +56,63 @@ pub struct Registry {
     pub skills: BTreeMap<String, Entry>,
 }
 
+impl Registry {
+    /// Loads the registry if present and validates its keys.
+    fn load(root: &Path) -> Result<Self> {
+        let path = root.join("sklz.toml");
+        let registry: Self = match fs::read_to_string(&path) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        for name in registry.skills.keys() {
+            validate_name(name)?;
+        }
+        Ok(registry)
+    }
+}
+
+/// Reads installed directory names and their registry membership in name order.
+pub fn installed_skills(home: &Path) -> Result<Vec<(OsString, bool)>> {
+    let root = home.join(".agents");
+    let registry = Registry::load(&root)?;
+    let path = root.join("skills");
+    let entries = match fs::read_dir(&path) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+
+    // Matching on directory names without parsing or hashing installed manifests
+    let mut skills = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let manifest = entry.path().join(SKILL_FILE);
+        match fs::metadata(&manifest) {
+            Ok(meta) if meta.is_file() => {
+                let name = entry.file_name();
+                let managed = name
+                    .to_str()
+                    .is_some_and(|name| registry.skills.contains_key(name));
+                skills.push((name, managed));
+            }
+            Ok(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", manifest.display()));
+            }
+        }
+    }
+    skills.sort_unstable();
+    Ok(skills)
+}
+
 /// Locked view of the global skills directory and registry.
 pub struct Store {
     /// Registry snapshot updated after each successful operation.
@@ -77,19 +135,8 @@ impl Store {
             .open(root.join("sklz.lock"))?;
         lock.try_lock()
             .context("could not lock sklz state; another command may be running")?;
-        let path = root.join("sklz.toml");
-        let registry: Registry = match fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("invalid {}", path.display()))?
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Registry::default(),
-            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
-        };
-        for name in registry.skills.keys() {
-            validate_name(name)?;
-        }
         Ok(Self {
-            registry,
+            registry: Registry::load(&root)?,
             root,
             _lock: lock,
         })

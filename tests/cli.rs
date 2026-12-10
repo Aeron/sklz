@@ -78,6 +78,58 @@ fn failure(output: Output) -> String {
 }
 
 #[test]
+fn lists_no_skills_without_creating_state_in_a_fresh_home() -> Result<()> {
+    let home = tempdir()?;
+    assert_eq!(
+        success(cli(home.path()).arg("list").output()?),
+        "No installed skills\n"
+    );
+    assert!(!home.path().join(".agents").exists());
+    Ok(())
+}
+
+#[test]
+fn lists_installed_skills_by_name_and_registry_membership() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let skills = home.path().join(".agents/skills");
+    let local = skills.join("alpha");
+    fs::create_dir_all(&local)?;
+    fs::write(local.join("SKILL.md"), markdown("local-name", "Unmanaged"))?;
+    assert_eq!(
+        success(cli(home.path()).arg("list").output()?),
+        "alpha (unmanaged)\n"
+    );
+    assert!(!home.path().join(".agents/sklz.lock").exists());
+
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(repo.path(), "beta", "Managed")?;
+    write_skill(repo.path(), "missing", "Removed locally")?;
+    commit(repo.path())?;
+    success(
+        cli(home.path())
+            .args(["add", repo.path().to_str().unwrap(), "--all"])
+            .output()?,
+    );
+    fs::remove_dir_all(skills.join("missing"))?;
+    fs::write(skills.join("beta/SKILL.md"), "Locally edited")?;
+    fs::write(skills.join("README.md"), "Not a skill")?;
+    fs::create_dir(skills.join("notes"))?;
+    let expected = "alpha (unmanaged)\nbeta (managed by sklz)\n";
+    #[cfg(unix)]
+    let expected = {
+        use std::os::unix::fs::symlink;
+        symlink(&local, skills.join("linked"))?;
+        symlink(skills.join("missing"), skills.join("broken"))?;
+        format!("{expected}linked (unmanaged)\n")
+    };
+    for command in ["list", "ls"] {
+        assert_eq!(success(cli(home.path()).arg(command).output()?), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn selects_skills_and_updates_changed_directories() -> Result<()> {
     let repo = tempdir()?;
     let home = tempdir()?;
