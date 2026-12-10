@@ -6,8 +6,9 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use inquire::MultiSelect;
+use inquire::{MultiSelect, ui::StyleSheet};
 use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{IsTerminal, stderr, stdin};
 use std::path::Path;
@@ -153,7 +154,11 @@ fn add_repo(
     let found = source::discover(checkout.path(), &requested)?;
     ensure!(!found.is_empty(), "no valid SKILL.md files found");
     if !all && requested.is_empty() && found.len() > 1 {
-        requested = pick_skills(found.iter().map(|(name, _)| name.clone()).collect())?;
+        requested = pick_skills(
+            home,
+            found.iter().map(|(name, _)| name.clone()).collect(),
+            mode,
+        )?;
         if requested.is_empty() {
             return Ok(());
         }
@@ -198,7 +203,7 @@ fn add_repo(
 }
 
 /// Prompts for skill names or reports how to select them non-interactively.
-fn pick_skills(mut names: Vec<String>) -> Result<Vec<String>> {
+fn pick_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> Result<Vec<String>> {
     names.sort_unstable();
     names.dedup();
     ensure!(
@@ -206,12 +211,54 @@ fn pick_skills(mut names: Vec<String>) -> Result<Vec<String>> {
         "multiple skills found: {}; repeat --skill NAME or use --all",
         names.join(", ")
     );
-    Ok(MultiSelect::new("Select skills", names)
+
+    // Reading installed skills without holding the registry lock during the prompt
+    let (installed, available) = split_skill_choices(home, names, mode)?;
+    if !installed.is_empty() {
+        eprintln!("Already installed:");
+        for name in installed {
+            eprintln!("  [*] {name}");
+        }
+    }
+    if available.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Coloring only key names when the terminal supports color
+    let (key, reset) = if std::env::var_os("NO_COLOR").is_none()
+        && std::env::var_os("CLICOLOR").is_none_or(|value| value != "0")
+        && std::env::var_os("TERM").is_some_and(|term| term != "dumb")
+    {
+        ("\x1b[36m", "\x1b[39m")
+    } else {
+        ("", "")
+    };
+    let help = format!(
+        "{key}↑/↓{reset} move • {key}space{reset} toggle • {key}enter{reset} confirm • {key}esc{reset} cancel"
+    );
+    let prompt = MultiSelect::new("Select skills", available);
+    let render = prompt.render_config.with_help_message(StyleSheet::empty());
+    Ok(prompt
         .without_filtering()
-        .with_help_message("Up/Down to move, Space to toggle, Enter to confirm, Esc to cancel")
+        .with_render_config(render)
+        .with_help_message(&help)
         .prompt_skippable()
         .context("could not select repository skills")?
         .unwrap_or_default())
+}
+
+/// Separates already installed skills from selectable options.
+fn split_skill_choices(
+    home: &Path,
+    names: Vec<String>,
+    mode: InstallMode,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let installed: HashMap<_, _> = store::installed_skills(home)?.into_iter().collect();
+    Ok(names.into_iter().partition(|name| {
+        installed
+            .get(OsStr::new(name))
+            .is_some_and(|&managed| managed || mode == InstallMode::Add)
+    }))
 }
 
 /// Applies an add operation and reports how the skill became managed.
@@ -286,4 +333,31 @@ fn update(store: &mut Store, name: Option<String>) -> Result<()> {
     }
     ensure!(failed == 0, "{failed} skill update(s) failed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separates_installed_skills_but_keeps_unmanaged_skills_selectable_for_adoption() -> Result<()>
+    {
+        let home = tempfile::tempdir()?;
+        let skills = home.path().join(".agents/skills");
+        fs::create_dir_all(skills.join("alpha"))?;
+        fs::create_dir_all(skills.join("beta"))?;
+        fs::write(skills.join("alpha").join(source::SKILL_FILE), "Local skill")?;
+        let names = vec!["alpha".into(), "beta".into()];
+
+        let (installed, available) =
+            split_skill_choices(home.path(), names.clone(), InstallMode::Add)?;
+        assert_eq!(installed, ["alpha"]);
+        assert_eq!(available, ["beta"]);
+
+        let (installed, available) = split_skill_choices(home.path(), names, InstallMode::Adopt)?;
+        assert!(installed.is_empty());
+        assert_eq!(available, ["alpha", "beta"]);
+        assert!(!home.path().join(".agents/sklz.lock").exists());
+        Ok(())
+    }
 }
