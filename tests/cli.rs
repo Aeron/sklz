@@ -220,13 +220,47 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
 }
 
 #[test]
-fn keeps_agent_only_skills_and_rejects_non_hidden_duplicates() -> Result<()> {
+fn looks_outside_top_level_skills_only_for_missing_names() -> Result<()> {
+    let repo = tempdir()?;
+    let preferred_home = tempdir()?;
+    let mixed_home = tempdir()?;
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(repo.path(), "alpha", "Portable skill")?;
+    let plugin = repo.path().join("plugins/example");
+    write_skill(&plugin, "alpha", "Plugin variant")?;
+    write_skill(&plugin, "beta", "Plugin only")?;
+    write_skill(&plugin, "Invalid", "Malformed skill name")?;
+    commit(repo.path())?;
+
+    let add =
+        |home: &Path, args: &[&str]| cli(home).arg("add").arg(repo.path()).args(args).output();
+    let output = add(preferred_home.path(), &["--skill", "alpha"])?;
+    assert!(output.stderr.is_empty(), "{:?}", output);
+    assert_eq!(success(output), "Installed alpha\n");
+    assert_eq!(
+        success(add(
+            mixed_home.path(),
+            &["--skill", "alpha", "--skill", "beta"]
+        )?),
+        "Installed alpha\nInstalled beta\n"
+    );
+    for home in [&preferred_home, &mixed_home] {
+        assert_eq!(
+            fs::read_to_string(home.path().join(".agents/skills/alpha/SKILL.md"))?,
+            markdown("alpha", "Portable skill")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn keeps_agent_only_skills_and_rejects_duplicates_within_skills() -> Result<()> {
     let repo = tempdir()?;
     let home = tempdir()?;
     git(repo.path(), &["init", "-b", "trunk"])?;
     write_skill(&repo.path().join(".agents"), "agent-only", "Agent only")?;
     write_skill(repo.path(), "alpha", "Portable skill")?;
-    let duplicate = repo.path().join("SKILL.md");
+    let duplicate = repo.path().join("skills/SKILL.md");
     fs::write(&duplicate, markdown("alpha", "Duplicate"))?;
     commit(repo.path())?;
 

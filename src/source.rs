@@ -154,10 +154,37 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
     Ok(response.body_mut().read_to_vec()?)
 }
 
-/// Finds valid skill names and their repository-relative directories.
-pub fn discover(repo: &Path) -> Result<Vec<(String, PathBuf)>> {
+/// Finds valid skills, preferring the top-level skills directory for each name.
+pub fn discover(repo: &Path, requested: &[String]) -> Result<Vec<(String, PathBuf)>> {
+    let primary = repo.join("skills");
+    let mut skills = if primary.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+        discover_in(repo, repo_files(&primary, None))?
+    } else {
+        Vec::new()
+    };
+    let primary_names: HashSet<_> = skills.iter().map(|(name, _)| name.as_str()).collect();
+    if !requested.is_empty()
+        && requested
+            .iter()
+            .all(|name| primary_names.contains(name.as_str()))
+    {
+        return Ok(skills);
+    }
+
+    // Keeping fallback skills only when no portable copy has that name
+    let mut fallback = discover_in(repo, repo_files(repo, Some(&primary)))?;
+    fallback.retain(|(name, _)| !primary_names.contains(name.as_str()));
+    skills.extend(fallback);
+    Ok(skills)
+}
+
+/// Reads skill manifests from a walk and records paths relative to the checkout.
+fn discover_in(
+    repo: &Path,
+    entries: impl Iterator<Item = walkdir::Result<walkdir::DirEntry>>,
+) -> Result<Vec<(String, PathBuf)>> {
     let mut skills = Vec::new();
-    for entry in repo_files(repo) {
+    for entry in entries {
         let entry = entry?;
         if entry.file_name() != SKILL_FILE || !entry.file_type().is_file() {
             continue;
@@ -168,20 +195,6 @@ pub fn discover(repo: &Path) -> Result<Vec<(String, PathBuf)>> {
             Err(error) => eprintln!("Skipping {}: {error:#}", path.display()),
         }
     }
-
-    // Preferring portable skills over mirrored copies in hidden agent directories
-    let portable_names: HashSet<_> = skills
-        .iter()
-        .filter(|(_, path)| path.starts_with("skills"))
-        .map(|(name, _)| name.clone())
-        .collect();
-    skills.retain(|(name, path)| {
-        let hidden = path
-            .iter()
-            .next()
-            .is_some_and(|part| part.as_encoded_bytes().starts_with(b"."));
-        !hidden || !portable_names.contains(name)
-    });
     Ok(skills)
 }
 
@@ -219,7 +232,7 @@ pub fn copy_skill(dir: &Path, destination: &Path, name: &str) -> Result<()> {
         "upstream skill name changed from {name}"
     );
 
-    for entry in repo_files(dir).skip(1) {
+    for entry in repo_files(dir, None).skip(1) {
         let entry = entry?;
         let target = destination.join(entry.path().strip_prefix(dir)?);
         if entry.file_type().is_dir() {
@@ -237,10 +250,15 @@ pub fn copy_skill(dir: &Path, destination: &Path, name: &str) -> Result<()> {
 }
 
 /// Walks repository files in stable order without following links.
-fn repo_files(dir: &Path) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
+fn repo_files(
+    dir: &Path,
+    exclude: Option<&Path>,
+) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> {
     WalkDir::new(dir)
         .follow_root_links(false)
         .sort_by_file_name()
         .into_iter()
-        .filter_entry(|e| !e.file_name().eq_ignore_ascii_case(".git"))
+        .filter_entry(move |e| {
+            Some(e.path()) != exclude && !e.file_name().eq_ignore_ascii_case(".git")
+        })
 }

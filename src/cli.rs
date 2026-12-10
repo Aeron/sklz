@@ -123,7 +123,7 @@ fn add_repo(
     }
     let repo = source::git_source(input)?;
     let checkout = source::clone_repo(&repo)?;
-    let found = source::discover(checkout.path())?;
+    let found = source::discover(checkout.path(), requested)?;
     ensure!(!found.is_empty(), "no valid SKILL.md files found");
     if !all && requested.is_empty() && found.len() > 1 {
         let names: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
