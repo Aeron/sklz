@@ -461,7 +461,20 @@ fn adopts_a_matching_git_skill_without_replacing_it() -> Result<()> {
             .output()
     };
     assert!(failure(adopt()?).contains("no installed skill"));
-    fs::create_dir_all(&installed)?;
+    let mixed_case = installed.with_file_name("Alpha");
+    fs::create_dir_all(&mixed_case)?;
+    fs::write(mixed_case.join("SKILL.md"), &manifest)?;
+    fs::write(mixed_case.join("asset.bin"), [42])?;
+    let expected = if installed.exists() {
+        "does not match the exact spelling"
+    } else {
+        "no installed skill"
+    };
+    assert!(failure(adopt()?).contains(expected));
+    assert!(!registry.exists());
+    let temporary = installed.with_file_name("temp-alpha");
+    fs::rename(mixed_case, &temporary)?;
+    fs::rename(temporary, &installed)?;
     let skill_file = installed.join("SKILL.md");
     let asset = installed.join("asset.bin");
     fs::write(&skill_file, &manifest)?;

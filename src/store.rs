@@ -173,9 +173,22 @@ impl Store {
             !managed,
             "{name} is already managed; use sklz update {name}"
         );
-        let path = self.root.join("skills").join(name);
+        let skills = self.root.join("skills");
+        let path = skills.join(name);
         match fs::symlink_metadata(&path) {
-            Ok(meta) if mode == InstallMode::Adopt && meta.is_dir() => Ok(()),
+            Ok(meta) if mode == InstallMode::Adopt && meta.is_dir() => {
+                // Checking the spelling recorded on disk, not the filesystem lookup rules
+                for entry in fs::read_dir(&skills)
+                    .with_context(|| format!("reading {}", skills.display()))?
+                {
+                    if entry?.file_name() == name {
+                        return Ok(());
+                    }
+                }
+                bail!(
+                    "installed directory does not match the exact spelling {name:?}; left untouched"
+                )
+            }
             Ok(_) if mode == InstallMode::Adopt => {
                 bail!("not a regular directory: {}", path.display())
             }
@@ -243,6 +256,7 @@ impl Store {
             .insert(name.to_owned(), Entry { source, digest });
         let publish_registry = self.stage_registry(&next)?;
         if mode == InstallMode::Adopt {
+            self.ensure_target(name, mode)?;
             publish_registry()?;
         } else {
             fs::create_dir_all(skills)?;

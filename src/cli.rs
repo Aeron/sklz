@@ -224,6 +224,9 @@ fn pick_repo_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> R
             eprintln!("  [*] {name}");
         }
     }
+    if mode == InstallMode::Adopt && available.is_empty() {
+        println!("No eligible installed skills to adopt");
+    }
     pick_skills("Select skills", available)
 }
 
@@ -275,12 +278,26 @@ fn split_skill_choices(
     names: Vec<String>,
     mode: InstallMode,
 ) -> Result<(Vec<String>, Vec<String>)> {
-    let installed: HashMap<_, _> = store::installed_skills(home)?.into_iter().collect();
-    Ok(names.into_iter().partition(|name| {
-        installed
-            .get(OsStr::new(name))
-            .is_some_and(|&managed| managed || mode == InstallMode::Add)
-    }))
+    let known: HashMap<_, _> = store::installed_skills(home)?.into_iter().collect();
+    let skills = home.join(".agents/skills");
+    let (mut installed, mut available) = (Vec::new(), Vec::new());
+    for name in names {
+        match known.get(OsStr::new(&name)) {
+            Some(false)
+                if mode == InstallMode::Adopt
+                    && skills
+                        .join(&name)
+                        .symlink_metadata()
+                        .is_ok_and(|meta| meta.is_dir()) =>
+            {
+                available.push(name);
+            }
+            Some(_) => installed.push(name),
+            None if mode == InstallMode::Add => available.push(name),
+            None => {}
+        }
+    }
+    Ok((installed, available))
 }
 
 /// Applies an add operation and reports how the skill became managed.
@@ -407,23 +424,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn separates_installed_skills_but_keeps_unmanaged_skills_selectable_for_adoption() -> Result<()>
-    {
+    fn offers_only_installed_unmanaged_directories_for_adoption() -> Result<()> {
         let home = tempfile::tempdir()?;
         let skills = home.path().join(".agents/skills");
         fs::create_dir_all(skills.join("alpha"))?;
         fs::create_dir_all(skills.join("beta"))?;
         fs::write(skills.join("alpha").join(source::SKILL_FILE), "Local skill")?;
-        let names = vec!["alpha".into(), "beta".into()];
+        let names = vec!["alpha".into(), "beta".into(), "missing".into()];
 
         let (installed, available) =
             split_skill_choices(home.path(), names.clone(), InstallMode::Add)?;
         assert_eq!(installed, ["alpha"]);
-        assert_eq!(available, ["beta"]);
+        assert_eq!(available, ["beta", "missing"]);
 
         let (installed, available) = split_skill_choices(home.path(), names, InstallMode::Adopt)?;
         assert!(installed.is_empty());
-        assert_eq!(available, ["alpha", "beta"]);
+        assert_eq!(available, ["alpha"]);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(skills.join("alpha"), skills.join("linked"))?;
+            let (installed, available) =
+                split_skill_choices(home.path(), vec!["linked".into()], InstallMode::Adopt)?;
+            assert_eq!(installed, ["linked"]);
+            assert!(available.is_empty());
+        }
         assert!(!home.path().join(".agents/sklz.lock").exists());
         Ok(())
     }
