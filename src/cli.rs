@@ -1,0 +1,225 @@
+//! Parses and runs skill management commands.
+
+use crate::{
+    source,
+    store::{InstallMode, Source, Store},
+};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+/// Top-level skill management options.
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Add and update skills in ~/.agents/skills",
+    arg_required_else_help = true
+)]
+struct Cli {
+    /// Operation requested by the caller.
+    #[command(subcommand)]
+    command: Command,
+}
+
+/// Supported skill operations.
+#[derive(Subcommand)]
+enum Command {
+    /// Installs skills from Git or a raw SKILL.md URL.
+    Add(AddArgs),
+    /// Updates one managed skill, or all managed skills if no name is given.
+    Update {
+        /// Name of the managed skill.
+        name: Option<String>,
+    },
+}
+
+/// Source and selection options for adding skills.
+#[derive(Args)]
+struct AddArgs {
+    /// GitHub owner/repo, Git URL, local Git path, or raw URL with --exact.
+    source: String,
+    /// Selects every skill in the repository.
+    #[arg(long, conflicts_with_all = ["skills", "exact"])]
+    all: bool,
+    /// Selects a skill by its exact frontmatter name; repeat for more names.
+    #[arg(long = "skill", value_name = "NAME", conflicts_with = "exact")]
+    skills: Vec<String>,
+    /// Downloads only the raw SKILL.md at the given HTTP(S) URL.
+    #[arg(long)]
+    exact: bool,
+    /// Registers existing unmanaged skills that match the source without replacing files.
+    #[arg(long)]
+    adopt: bool,
+}
+
+/// Opens the global store and dispatches the requested operation.
+pub(crate) fn run() -> Result<()> {
+    let Cli { command } = Cli::parse();
+    let home = std::env::home_dir().context("could not find your home directory")?;
+    let mut store = Store::open(&home)?;
+    match command {
+        Command::Add(args) => add(&mut store, args),
+        Command::Update { name } => update(&mut store, name),
+    }
+}
+
+/// Adds or adopts the requested skills from Git or a raw URL.
+fn add(store: &mut Store, args: AddArgs) -> Result<()> {
+    let mode = if args.adopt {
+        InstallMode::Adopt
+    } else {
+        InstallMode::Add
+    };
+    if args.exact {
+        let bytes = source::download(&args.source)?;
+        let name = source::skill_name(&bytes).context("expected raw SKILL.md, not a web page")?;
+        return add_skill(
+            store,
+            &name,
+            Source::Exact { url: args.source },
+            mode,
+            |stage| {
+                fs::write(stage.join(source::SKILL_FILE), bytes)?;
+                Ok(())
+            },
+        );
+    }
+    add_repo(store, &args.source, args.all, &args.skills, mode)
+}
+
+/// Resolves the selected repository skills before installing or adopting them.
+fn add_repo(
+    store: &mut Store,
+    input: &str,
+    all: bool,
+    requested: &[String],
+    mode: InstallMode,
+) -> Result<()> {
+    for name in requested {
+        source::validate_name(name)?;
+    }
+    let repo = source::git_source(input)?;
+    let checkout = source::clone_repo(&repo)?;
+    let found = source::discover(checkout.path())?;
+    ensure!(!found.is_empty(), "no valid SKILL.md files found");
+    if !all && requested.is_empty() && found.len() > 1 {
+        let names: Vec<_> = found.iter().map(|(name, _)| name.as_str()).collect();
+        bail!(
+            "multiple skills found: {}; repeat --skill NAME or use --all",
+            names.join(", ")
+        );
+    }
+
+    // Resolving selections and collisions before writing any skill
+    let mut selected = BTreeMap::new();
+    for (name, path) in found {
+        if all || requested.is_empty() || requested.contains(&name) {
+            ensure!(
+                !selected.contains_key(&name),
+                "multiple SKILL.md files named {name}"
+            );
+            selected.insert(name, path);
+        }
+    }
+    for name in requested {
+        ensure!(
+            selected.contains_key(name),
+            "skill {name:?} not found in {repo}"
+        );
+    }
+    for name in selected.keys() {
+        store.ensure_target(name, mode)?;
+    }
+
+    for (name, path) in selected {
+        let dir = source::skill_dir(checkout.path(), &path)?;
+        add_skill(
+            store,
+            &name,
+            Source::Git {
+                repo: repo.clone(),
+                path,
+            },
+            mode,
+            |stage| source::copy_skill(&dir, stage, &name),
+        )?;
+    }
+    Ok(())
+}
+
+/// Applies an add operation and reports how the skill became managed.
+fn add_skill(
+    store: &mut Store,
+    name: &str,
+    source: Source,
+    mode: InstallMode,
+    stage_files: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    store.install(name, source, mode, stage_files)?;
+    let action = if mode == InstallMode::Adopt {
+        "Adopted"
+    } else {
+        "Installed"
+    };
+    println!("{action} {name}");
+    Ok(())
+}
+
+/// Updates selected registry entries, sharing one checkout per repository.
+fn update(store: &mut Store, name: Option<String>) -> Result<()> {
+    let mut skills = store.registry.skills.clone();
+    if let Some(name) = name {
+        store.ensure_target(&name, InstallMode::Update)?;
+        skills.retain(|key, _| key == &name);
+    }
+    if skills.is_empty() {
+        println!("No managed skills");
+        return Ok(());
+    }
+
+    let mut checkouts = HashMap::<String, Result<TempDir>>::new();
+    let mut failed = 0;
+    for (name, entry) in skills {
+        let result =
+            store.install(
+                &name,
+                entry.source.clone(),
+                InstallMode::Update,
+                |stage| match entry.source {
+                    Source::Git { repo, path } => {
+                        let checkout = checkouts
+                            .entry(repo.clone())
+                            .or_insert_with(|| source::clone_repo(&repo));
+                        let checkout = checkout
+                            .as_ref()
+                            .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+                        let dir = source::skill_dir(checkout.path(), &path)?;
+                        source::copy_skill(&dir, stage, &name)
+                    }
+                    Source::Exact { url } => {
+                        let bytes = source::download(&url)?;
+                        let actual = source::skill_name(&bytes)?;
+                        ensure!(
+                            actual == name,
+                            "upstream skill name changed from {name} to {actual}"
+                        );
+                        fs::write(stage.join(source::SKILL_FILE), bytes)?;
+                        Ok(())
+                    }
+                },
+            );
+        match result {
+            Ok(true) => println!("Updated {name}"),
+            Ok(false) => println!("Unchanged {name}"),
+            Err(error) => {
+                eprintln!("{name}: {error:#}");
+                failed += 1;
+            }
+        }
+    }
+    ensure!(failed == 0, "{failed} skill update(s) failed");
+    Ok(())
+}

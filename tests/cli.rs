@@ -1,0 +1,343 @@
+//! Exercises the command line in isolated homes with local Git and HTTP sources.
+
+use anyhow::{Result, ensure};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::thread;
+use tempfile::tempdir;
+
+/// Runs Git without inheriting the user's Git configuration.
+fn git(repo: &Path, args: &[&str]) -> Result<()> {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .env("GIT_CONFIG_GLOBAL", repo.join("no-config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+fn commit(repo: &Path) -> Result<()> {
+    git(repo, &["add", "--all"])?;
+    git(
+        repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--no-gpg-sign",
+            "-m",
+            "fixture",
+        ],
+    )
+}
+
+fn markdown(name: &str, body: &str) -> String {
+    format!("---\nname: '{name}'\ndescription: >-\n  An example skill.\n---\n{body}\n")
+}
+
+fn write_skill(repo: &Path, name: &str, body: &str) -> Result<()> {
+    let dir = repo.join("skills/group").join(name);
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("SKILL.md"), markdown(name, body))?;
+    Ok(())
+}
+
+fn cli(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sklz"));
+    command.env("HOME", home).env("USERPROFILE", home);
+    command
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn failure(output: Output) -> String {
+    assert!(
+        !output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[test]
+fn selects_skills_and_updates_changed_directories() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let all_home = tempdir()?;
+    let source = repo.path().to_str().unwrap();
+    let skills = home.path().join(".agents/skills");
+    let all_skills = all_home.path().join(".agents/skills");
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    for name in ["alpha", "beta", "gamma"] {
+        write_skill(repo.path(), name, "Original")?;
+    }
+    let alpha = repo.path().join("skills/group/alpha");
+    fs::write(alpha.join("asset.bin"), [0, 42, 255])?;
+    commit(repo.path())?;
+
+    assert!(failure(cli(home.path()).args(["add", source]).output()?).contains("multiple skills"));
+    assert!(
+        failure(
+            cli(home.path())
+                .args(["add", source, "--skill", "alpha", "--skill", "unknown"])
+                .output()?
+        )
+        .contains("not found")
+    );
+    for args in [
+        ["--skills", "alpha", "beta"],
+        ["--skill", "alpha", "beta"],
+        ["--all", "--skill", "alpha"],
+    ] {
+        failure(cli(home.path()).args(["add", source]).args(args).output()?);
+    }
+    assert!(!skills.exists());
+    success(
+        cli(home.path())
+            .args(["add", source, "--skill", "alpha", "--skill", "beta"])
+            .output()?,
+    );
+    assert_eq!(fs::read(skills.join("alpha/asset.bin"))?, [0, 42, 255]);
+    assert!(skills.join("beta/SKILL.md").is_file());
+    assert!(!skills.join("gamma").exists());
+    success(
+        cli(all_home.path())
+            .args(["add", source, "--all"])
+            .output()?,
+    );
+    assert!(all_skills.join("gamma/SKILL.md").is_file());
+
+    // Changing unrelated repository files does not change the installed digest
+    let registry = home.path().join(".agents/sklz.toml");
+    let original_registry = fs::read(&registry)?;
+    fs::write(repo.path().join("README.md"), "Unrelated")?;
+    commit(repo.path())?;
+    let stdout = success(cli(home.path()).arg("update").output()?);
+    assert!(stdout.contains("Unchanged alpha") && stdout.contains("Unchanged beta"));
+    assert_eq!(fs::read(&registry)?, original_registry);
+
+    fs::remove_file(alpha.join("asset.bin"))?;
+    fs::write(alpha.join("replacement.txt"), "New asset")?;
+    write_skill(repo.path(), "beta", "Remote beta")?;
+    commit(repo.path())?;
+    success(cli(home.path()).args(["update", "alpha"]).output()?);
+    assert!(!skills.join("alpha/asset.bin").exists());
+    assert_eq!(
+        fs::read_to_string(skills.join("alpha/replacement.txt"))?,
+        "New asset"
+    );
+    assert_eq!(
+        fs::read_to_string(skills.join("beta/SKILL.md"))?,
+        markdown("beta", "Original")
+    );
+
+    fs::write(all_skills.join("alpha/notes.txt"), "Local notes")?;
+    fs::remove_dir_all(repo.path().join("skills/group/gamma"))?;
+    commit(repo.path())?;
+    let stderr = failure(cli(all_home.path()).arg("update").output()?);
+    assert!(stderr.contains("alpha has local edits") && stderr.contains("gamma:"));
+    assert_eq!(
+        fs::read_to_string(all_skills.join("alpha/notes.txt"))?,
+        "Local notes"
+    );
+    assert!(all_skills.join("alpha/asset.bin").is_file());
+    assert_eq!(
+        fs::read_to_string(all_skills.join("beta/SKILL.md"))?,
+        markdown("beta", "Remote beta")
+    );
+    assert!(all_skills.join("gamma/SKILL.md").is_file());
+    Ok(())
+}
+
+#[test]
+fn preserves_unmanaged_destinations_and_rejects_source_symlinks() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let source = repo.path().to_str().unwrap();
+    let installed = home.path().join(".agents/skills/alpha");
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    fs::write(repo.path().join("SKILL.md"), markdown("alpha", "Original"))?;
+    commit(repo.path())?;
+    fs::create_dir_all(&installed)?;
+    fs::write(installed.join("notes.txt"), "Keep me")?;
+    assert!(failure(cli(home.path()).args(["add", source]).output()?).contains("unmanaged"));
+    assert_eq!(fs::read_to_string(installed.join("notes.txt"))?, "Keep me");
+    fs::remove_dir_all(&installed)?;
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(repo.path(), &installed)?;
+        assert!(
+            failure(cli(home.path()).args(["add", source, "--adopt"]).output()?)
+                .contains("not a regular directory")
+        );
+        assert_eq!(fs::read_link(&installed)?, repo.path());
+        fs::remove_file(&installed)?;
+
+        std::os::unix::fs::symlink("/outside", repo.path().join("link"))?;
+        commit(repo.path())?;
+        assert!(
+            failure(cli(home.path()).args(["add", source]).output()?)
+                .contains("symlinks are not copied")
+        );
+        assert!(!installed.exists());
+        git(repo.path(), &["rm", "link"])?;
+        commit(repo.path())?;
+    }
+
+    success(cli(home.path()).args(["add", source]).output()?);
+    assert!(installed.join("SKILL.md").is_file());
+    assert!(!installed.join(".git").exists());
+    assert!(success(cli(home.path()).arg("update").output()?).contains("Unchanged alpha"));
+    Ok(())
+}
+
+#[test]
+fn adopts_a_matching_git_skill_without_replacing_it() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let source = repo.path().to_str().unwrap();
+    let installed = home.path().join(".agents/skills/alpha");
+    let registry = home.path().join(".agents/sklz.toml");
+    let manifest = markdown("alpha", "Original");
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(repo.path(), "alpha", "Original")?;
+    write_skill(repo.path(), "beta", "Other skill")?;
+    fs::write(repo.path().join("skills/group/alpha/asset.bin"), [42])?;
+    commit(repo.path())?;
+
+    let adopt = || {
+        cli(home.path())
+            .args(["add", source, "--adopt", "--skill", "alpha"])
+            .output()
+    };
+    assert!(failure(adopt()?).contains("no installed skill"));
+    fs::create_dir_all(&installed)?;
+    let skill_file = installed.join("SKILL.md");
+    let asset = installed.join("asset.bin");
+    fs::write(&skill_file, &manifest)?;
+    fs::write(&asset, [99])?;
+    assert!(failure(adopt()?).contains("differs from upstream"));
+    assert_eq!(fs::read(&asset)?, [99]);
+    assert!(!registry.exists());
+
+    fs::write(&asset, [42])?;
+    #[cfg(unix)]
+    let before = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&skill_file)?.ino()
+    };
+    assert!(success(adopt()?).contains("Adopted alpha"));
+    assert!(!installed.with_file_name("beta").exists());
+    assert_eq!(fs::read_to_string(&skill_file)?, manifest);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(fs::metadata(&skill_file)?.ino(), before);
+    }
+    assert!(failure(adopt()?).contains("already managed"));
+    assert!(success(cli(home.path()).arg("update").output()?).contains("Unchanged alpha"));
+
+    write_skill(repo.path(), "alpha", "Remote update")?;
+    commit(repo.path())?;
+    assert!(success(cli(home.path()).arg("update").output()?).contains("Updated alpha"));
+    assert_eq!(
+        fs::read_to_string(&skill_file)?,
+        markdown("alpha", "Remote update")
+    );
+    Ok(())
+}
+
+#[test]
+fn downloads_and_updates_only_the_exact_file_without_git() -> Result<()> {
+    let home = tempdir()?;
+    let adopt_home = tempdir()?;
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let url = format!("http://{}/raw?format=markdown", listener.local_addr()?);
+    let body = markdown("alpha", "Updated");
+    let responses = [
+        markdown("alpha", "Original"),
+        markdown("alpha", "Unwanted replacement"),
+        markdown("alpha", "Original"),
+        markdown("alpha", "Original"),
+        body.clone(),
+        body.clone(),
+        "<html>Not markdown</html>".to_owned(),
+        markdown("other", "Renamed"),
+    ];
+    let server = thread::spawn(move || -> Result<()> {
+        for body in responses {
+            let (mut socket, _) = listener.accept()?;
+            let mut request = BufReader::new(&mut socket);
+            let mut line = String::new();
+            request.read_line(&mut line)?;
+            assert!(line.starts_with("GET /raw?format=markdown "), "{line:?}");
+            loop {
+                line.clear();
+                if request.read_line(&mut line)? == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+        }
+        Ok(())
+    });
+    let run_at = |home: &Path, args: &[&str]| {
+        cli(home)
+            .env("PATH", "")
+            .env("NO_PROXY", "127.0.0.1")
+            .args(args)
+            .output()
+    };
+    let run = |args: &[&str]| run_at(home.path(), args);
+    success(run(&["add", "--exact", &url])?);
+    let installed = home.path().join(".agents/skills/alpha");
+    assert_eq!(fs::read_dir(&installed)?.count(), 1);
+    assert!(failure(run(&["add", "--exact", &url])?).contains("already managed"));
+    assert_eq!(
+        fs::read_to_string(installed.join("SKILL.md"))?,
+        markdown("alpha", "Original")
+    );
+    let adopted = adopt_home.path().join(".agents/skills/alpha");
+    fs::create_dir_all(&adopted)?;
+    fs::copy(installed.join("SKILL.md"), adopted.join("SKILL.md"))?;
+    let notes = adopted.join("notes.txt");
+    fs::write(&notes, "Keep me")?;
+    let adopt = || run_at(adopt_home.path(), &["add", "--exact", &url, "--adopt"]);
+    assert!(failure(adopt()?).contains("differs from upstream"));
+    assert_eq!(fs::read_to_string(&notes)?, "Keep me");
+    fs::remove_file(notes)?;
+    assert!(success(adopt()?).contains("Adopted alpha"));
+
+    success(run(&["update", "alpha"])?);
+    assert_eq!(fs::read_to_string(installed.join("SKILL.md"))?, body);
+    success(run_at(adopt_home.path(), &["update", "alpha"])?);
+    assert_eq!(fs::read_to_string(adopted.join("SKILL.md"))?, body);
+    assert!(failure(run(&["update"])?).contains("missing YAML frontmatter"));
+    assert!(failure(run(&["update"])?).contains("upstream skill name changed"));
+    assert_eq!(fs::read_to_string(installed.join("SKILL.md"))?, body);
+    server.join().unwrap()?;
+    Ok(())
+}

@@ -1,0 +1,18 @@
+[package]
+name = "sklz"
+version = "0.1.0"
+edition = "2024"
+description = "Manage agent skills in ~/.agents/skills without JavaScript."
+license = "Zlib"
+repository = "https://github.com/Aeron/sklz"
+
+[dependencies]
+anyhow = "1"
+blake3 = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+tempfile = "3"
+toml = "1"
+ureq = "3"
+walkdir = "2"
