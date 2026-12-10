@@ -32,6 +32,15 @@ enum Command {
     /// Lists installed skills and whether sklz manages them.
     #[command(visible_alias = "ls")]
     List,
+    /// Removes one managed skill.
+    ///
+    /// Leaves locally edited skills and unmanaged directories untouched.
+    /// If the directory is already missing, removes only the registry entry.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Exact name of the managed skill.
+        name: String,
+    },
     /// Updates one managed skill, or all managed skills if no name is given.
     Update {
         /// Name of the managed skill.
@@ -65,6 +74,11 @@ pub(crate) fn run() -> Result<()> {
     match command {
         Command::Add(args) => add(&mut Store::open(&home)?, args),
         Command::List => list(&home),
+        Command::Remove { name } => {
+            Store::open(&home)?.remove(&name)?;
+            println!("Removed {name}");
+            Ok(())
+        }
         Command::Update { name } => update(&mut Store::open(&home)?, name),
     }
 }

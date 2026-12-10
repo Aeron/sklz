@@ -130,6 +130,96 @@ fn lists_installed_skills_by_name_and_registry_membership() -> Result<()> {
 }
 
 #[test]
+fn remove_deletes_a_managed_directory_and_clears_stale_entries() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let skills = home.path().join(".agents/skills");
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(repo.path(), "alpha", "Managed")?;
+    write_skill(repo.path(), "beta", "Also managed")?;
+    fs::write(repo.path().join("skills/group/alpha/asset.bin"), [42])?;
+    commit(repo.path())?;
+    success(
+        cli(home.path())
+            .args(["add", repo.path().to_str().unwrap(), "--all"])
+            .output()?,
+    );
+
+    failure(cli(home.path()).arg("remove").output()?);
+    assert_eq!(
+        success(cli(home.path()).args(["remove", "alpha"]).output()?),
+        "Removed alpha\n"
+    );
+    assert!(!skills.join("alpha").exists());
+    assert_eq!(
+        success(cli(home.path()).arg("list").output()?),
+        "beta (managed by sklz)\n"
+    );
+
+    fs::remove_dir_all(skills.join("beta"))?;
+    assert_eq!(
+        success(cli(home.path()).args(["rm", "beta"]).output()?),
+        "Removed beta\n"
+    );
+    assert_eq!(
+        success(cli(home.path()).arg("update").output()?),
+        "No managed skills\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn remove_leaves_edited_and_unmanaged_skills_untouched() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let skills = home.path().join(".agents/skills");
+    let registry = home.path().join(".agents/sklz.toml");
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(repo.path(), "alpha", "Managed")?;
+    commit(repo.path())?;
+    success(
+        cli(home.path())
+            .args(["add", repo.path().to_str().unwrap()])
+            .output()?,
+    );
+    let before = fs::read(&registry)?;
+    let local = skills.join("local");
+    fs::create_dir(&local)?;
+    fs::write(local.join("SKILL.md"), "Unmanaged")?;
+    fs::write(skills.join("alpha/notes.txt"), "Local notes")?;
+
+    for (name, error) in [
+        ("alpha", "has local edits"),
+        ("local", "is not managed by sklz"),
+        ("../skills", "invalid skill name"),
+    ] {
+        assert!(failure(cli(home.path()).args(["rm", name]).output()?).contains(error));
+    }
+    assert_eq!(
+        fs::read_to_string(skills.join("alpha/notes.txt"))?,
+        "Local notes"
+    );
+    assert_eq!(fs::read_to_string(local.join("SKILL.md"))?, "Unmanaged");
+
+    #[cfg(unix)]
+    {
+        let installed = skills.join("alpha");
+        let original = home.path().join("original");
+        fs::rename(&installed, &original)?;
+        fs::remove_file(original.join("notes.txt"))?;
+        std::os::unix::fs::symlink(&original, &installed)?;
+        assert!(
+            failure(cli(home.path()).args(["rm", "alpha"]).output()?)
+                .contains("not a regular directory")
+        );
+        assert_eq!(fs::read_link(&installed)?, original);
+        assert!(original.join("SKILL.md").is_file());
+    }
+    assert_eq!(fs::read(registry)?, before);
+    Ok(())
+}
+
+#[test]
 fn selects_skills_and_updates_changed_directories() -> Result<()> {
     let repo = tempdir()?;
     let home = tempdir()?;

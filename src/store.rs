@@ -222,23 +222,15 @@ impl Store {
         let mut next = self.registry.clone();
         next.skills
             .insert(name.to_owned(), Entry { source, digest });
-        let mut manifest = NamedTempFile::new_in(&self.root)?;
-        manifest.write_all(toml::to_string_pretty(&next)?.as_bytes())?;
-        manifest.as_file().sync_all()?;
-        let registry_path = self.root.join("sklz.toml");
-        let publish_registry = || -> Result<()> {
-            manifest
-                .persist(registry_path)
-                .context("writing the registry")?;
-            Ok(())
-        };
+        let publish_registry = self.stage_registry(&next)?;
         if mode == InstallMode::Adopt {
             publish_registry()?;
         } else {
             fs::create_dir_all(skills)?;
-            replace_skill(
+            change_skill(
                 stage,
                 &destination,
+                Some(&staged),
                 mode == InstallMode::Update,
                 publish_registry,
             )?;
@@ -246,31 +238,89 @@ impl Store {
         self.registry = next;
         Ok(true)
     }
+
+    /// Removes a managed skill without deleting local changes.
+    pub fn remove(&mut self, name: &str) -> Result<()> {
+        validate_name(name)?;
+        let entry = self
+            .registry
+            .skills
+            .get(name)
+            .with_context(|| format!("{name:?} is not managed by sklz"))?;
+        let destination = self.root.join("skills").join(name);
+
+        // Checking installed files before staging a backup for removal
+        let stage = match fs::symlink_metadata(&destination) {
+            Ok(_) => {
+                let local = fingerprint(&destination)
+                    .with_context(|| format!("cannot verify installed {name}; left untouched"))?;
+                ensure!(
+                    local == entry.digest,
+                    "{name} has local edits; left untouched"
+                );
+                Some(
+                    tempfile::Builder::new()
+                        .prefix(".sklz-stage-")
+                        .tempdir_in(&self.root)?,
+                )
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error).with_context(|| format!("checking {}", destination.display()));
+            }
+        };
+
+        // Clearing the registry even when there are no files left to remove
+        let mut next = self.registry.clone();
+        next.skills.remove(name);
+        let publish_registry = self.stage_registry(&next)?;
+        if let Some(stage) = stage {
+            change_skill(stage, &destination, None, true, publish_registry)?;
+        } else {
+            publish_registry()?;
+        }
+        self.registry = next;
+        Ok(())
+    }
+
+    /// Prepares the next registry for atomic publication.
+    fn stage_registry(&self, next: &Registry) -> Result<impl FnOnce() -> Result<()>> {
+        let mut manifest = NamedTempFile::new_in(&self.root)?;
+        manifest.write_all(toml::to_string_pretty(next)?.as_bytes())?;
+        manifest.as_file().sync_all()?;
+        let path = self.root.join("sklz.toml");
+        Ok(move || {
+            manifest.persist(path).context("writing the registry")?;
+            Ok(())
+        })
+    }
 }
 
-/// Publishes staged files and rolls back if the registry cannot be committed.
-fn replace_skill(
+/// Replaces or removes skill files and rolls back if the registry cannot be committed.
+fn change_skill(
     stage: TempDir,
     destination: &Path,
+    replacement: Option<&Path>,
     had_previous: bool,
     publish_registry: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let staged = stage.path().join("skill");
     let backup = stage.path().join("previous");
     if had_previous {
         fs::rename(destination, &backup).context("backing up the installed skill")?;
     }
 
-    let mut published = false;
+    let mut published = None;
     let result = (|| -> Result<()> {
-        fs::rename(&staged, destination).context("publishing the staged skill")?;
-        published = true;
+        if let Some(staged) = replacement {
+            fs::rename(staged, destination).context("publishing the staged skill")?;
+            published = Some(staged);
+        }
         publish_registry()
     })();
     if let Err(error) = result {
         let restored = (|| -> io::Result<()> {
-            if published {
-                fs::rename(destination, &staged)?;
+            if let Some(staged) = published {
+                fs::rename(destination, staged)?;
             }
             if had_previous {
                 fs::rename(&backup, destination)?;
@@ -351,10 +401,13 @@ mod tests {
             })
             .unwrap_err();
         assert!(error.to_string().contains("writing the registry"));
-        assert_eq!(
-            fs::read(store.root.join("skills/alpha/SKILL.md"))?,
-            b"original"
-        );
+        let installed = store.root.join("skills/alpha/SKILL.md");
+        assert_eq!(fs::read(&installed)?, b"original");
+
+        let error = store.remove("alpha").unwrap_err();
+        assert!(error.to_string().contains("writing the registry"));
+        assert_eq!(fs::read(&installed)?, b"original");
+        assert!(store.registry.skills.contains_key("alpha"));
         Ok(())
     }
 }
