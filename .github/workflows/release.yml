@@ -1,8 +1,10 @@
 name: Release
 
 on:
-  release:
-    types: [published]
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+'
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,8 +18,47 @@ env:
   RUST_BACKTRACE: short
 
 jobs:
+  verify-testing:
+    name: Verify tagged commit passed Testing
+    if: github.ref_type == 'tag' && github.event.deleted != true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify version and successful Testing run on main
+        id: verify
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 \
+            | jq -er '.packages[] | select(.name == "sklz").version')
+          if [ "$GITHUB_REF_NAME" != "$version" ]; then
+            echo "::error::Release tag must match Cargo.toml version $version."
+            exit 1
+          fi
+          commit=$(git rev-parse HEAD)
+          run_url=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow testing.yml \
+            --branch main --event push --commit "$commit" --status success \
+            --limit 1 --json url --jq '.[].url')
+          if [ -z "$run_url" ]; then
+            echo "::error::No successful Testing run from a push to main for $commit."
+            exit 1
+          fi
+          echo "Verified Testing run: $run_url"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build and stage (${{ matrix.target }})
+    needs: verify-testing
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -25,7 +66,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-latest
+            os: macos-15
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
           - target: aarch64-unknown-linux-gnu
@@ -33,6 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.verify-testing.outputs.commit }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -41,11 +83,12 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           cargo build --locked --release --target "$TARGET"
-          binary="target/$TARGET/release/sklz"
-          test "$("$binary" --version)" = "sklz $GITHUB_REF_NAME"
-          mkdir -p dist stage
-          cp "$binary" LICENSE stage/
-          tar -czf "dist/sklz-$TARGET.tar.gz" -C stage sklz LICENSE
+          mkdir -p dist stage unpacked
+          cp "target/$TARGET/release/sklz" LICENSE stage/
+          archive="dist/sklz-$TARGET.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C stage sklz LICENSE
+          tar -xzf "$archive" -C unpacked
+          test "$(./unpacked/sklz --version)" = "sklz $GITHUB_REF_NAME"
       - uses: actions/upload-artifact@v7
         with:
           name: sklz-${{ matrix.target }}
@@ -55,8 +98,8 @@ jobs:
           overwrite: true
 
   publish-release:
-    name: Upload GitHub release archives
-    needs: build
+    name: Publish GitHub release with archives
+    needs: [verify-testing, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -67,22 +110,47 @@ jobs:
           pattern: sklz-*
           path: dist
           merge-multiple: true
-      - name: Publish archives
+      - name: Verify and publish archives
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" dist/*.tar.gz
+          TESTED_COMMIT: ${{ needs.verify-testing.outputs.commit }}
+        run: |
+          set -- dist/sklz-aarch64-apple-darwin.tar.gz \
+            dist/sklz-x86_64-unknown-linux-gnu.tar.gz \
+            dist/sklz-aarch64-unknown-linux-gnu.tar.gz
+          for archive do
+            if [ ! -s "$archive" ]; then
+              echo "::error::Missing staged archive: $archive"
+              exit 1
+            fi
+          done
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [ "$commit" != "$TESTED_COMMIT" ]; then
+            echo "::error::Release tag no longer points to tested commit $TESTED_COMMIT."
+            exit 1
+          fi
+
+          # GitHub CLI uploads these assets to a draft before making it public
+          gh release create "$GITHUB_REF_NAME" "$@" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes
 
   publish-crate:
     name: Publish Cargo package
-    needs: publish-release
+    needs: [verify-testing, publish-release]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ needs.verify-testing.outputs.commit }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Publish to crates.io
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo publish --locked
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::Set the CARGO_REGISTRY_TOKEN repository secret before publishing to crates.io."
+            exit 1
+          fi
+          cargo publish --locked
