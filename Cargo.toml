@@ -23,3 +23,7 @@ tempfile = "3"
 toml = "1"
 ureq = "3"
 walkdir = "2"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
