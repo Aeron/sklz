@@ -168,45 +168,28 @@ impl Store {
         let managed = self.registry.skills.contains_key(name);
         if mode == InstallMode::Update {
             ensure!(managed, "{name:?} is not managed by sklz");
-            return Ok(());
+        } else {
+            ensure!(
+                !managed,
+                "{name} is already managed; use sklz update {name}"
+            );
         }
-        ensure!(
-            !managed,
-            "{name} is already managed; use sklz update {name}"
-        );
         let skills = self.root.join("skills");
         let path = skills.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if mode == InstallMode::Adopt && meta.is_dir() => {
-                // Checking the spelling recorded on disk, not the filesystem lookup rules
-                for entry in fs::read_dir(&skills)
-                    .with_context(|| format!("reading {}", skills.display()))?
-                {
-                    if entry?.file_name() == name {
-                        return Ok(());
-                    }
-                }
-                bail!(
-                    "installed directory does not match the exact spelling {name:?}; left untouched"
-                )
-            }
-            Ok(_) if mode == InstallMode::Adopt => {
-                bail!("not a regular directory: {}", path.display())
-            }
-            Ok(_) => bail!(
+        if mode == InstallMode::Add {
+            ensure!(
+                !path_present(&path)?,
                 "refusing to replace unmanaged {}; use --adopt if it matches upstream",
                 path.display()
-            ),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                ensure!(
-                    mode == InstallMode::Add,
-                    "no installed skill at {}",
-                    path.display()
-                );
-                Ok(())
-            }
-            Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
+            );
+        } else {
+            ensure!(
+                exact_installed_dir(&skills, name)?,
+                "no installed skill at {}",
+                path.display()
+            );
         }
+        Ok(())
     }
 
     /// Stages upstream files and returns whether the registry changed.
@@ -229,9 +212,8 @@ impl Store {
         let digest = fingerprint(&staged)?;
 
         // Checking for local changes after fetching, close to the replacement
-        if mode == InstallMode::Add {
-            self.ensure_target(name, mode)?;
-        } else {
+        self.ensure_target(name, mode)?;
+        if mode != InstallMode::Add {
             let local = fingerprint(&destination)
                 .with_context(|| format!("cannot verify installed {name}; left untouched"))?;
             if mode == InstallMode::Adopt {
@@ -288,27 +270,23 @@ impl Store {
             .skills
             .get(name)
             .with_context(|| format!("{name:?} is not managed by sklz"))?;
-        let destination = self.root.join("skills").join(name);
+        let skills = self.root.join("skills");
 
         // Checking installed files before staging a backup for removal
-        let stage = match fs::symlink_metadata(&destination) {
-            Ok(_) => {
-                let local = fingerprint(&destination)
-                    .with_context(|| format!("cannot verify installed {name}; left untouched"))?;
-                ensure!(
-                    local == entry.digest,
-                    "{name} has local edits; left untouched"
-                );
-                Some(
-                    tempfile::Builder::new()
-                        .prefix(".sklz-stage-")
-                        .tempdir_in(&self.root)?,
-                )
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => {
-                return Err(error).with_context(|| format!("checking {}", destination.display()));
-            }
+        let stage = if exact_installed_dir(&skills, name)? {
+            let local = fingerprint(&skills.join(name))
+                .with_context(|| format!("cannot verify installed {name}; left untouched"))?;
+            ensure!(
+                local == entry.digest,
+                "{name} has local edits; left untouched"
+            );
+            Some(
+                tempfile::Builder::new()
+                    .prefix(".sklz-stage-")
+                    .tempdir_in(&self.root)?,
+            )
+        } else {
+            None
         };
 
         // Clearing the registry even when there are no files left to remove
@@ -409,6 +387,25 @@ fn path_present(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).with_context(|| format!("checking {}", path.display())),
     }
+}
+
+/// Reports absence or verifies that the installed directory has the exact name.
+fn exact_installed_dir(skills: &Path, name: &str) -> Result<bool> {
+    let path = skills.join(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).with_context(|| format!("checking {}", path.display())),
+    };
+    ensure!(meta.is_dir(), "not a regular directory: {}", path.display());
+
+    // Checking the spelling recorded on disk, not the filesystem lookup rules
+    for entry in fs::read_dir(skills).with_context(|| format!("reading {}", skills.display()))? {
+        if entry?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    bail!("installed directory does not match the exact spelling {name:?}; left untouched")
 }
 
 /// Checks which of the backup, staged replacement, and installed paths exist.

@@ -236,6 +236,47 @@ fn remove_leaves_edited_and_unmanaged_skills_untouched() -> Result<()> {
 }
 
 #[test]
+fn preserves_a_case_renamed_skill() -> Result<()> {
+    let repo = tempdir()?;
+    let home = tempdir()?;
+    let skills = home.path().join(".agents/skills");
+    let registry = home.path().join(".agents/sklz.toml");
+    git(repo.path(), &["init", "-b", "trunk"])?;
+    write_skill(repo.path(), "alpha", "Original")?;
+    commit(repo.path())?;
+    success(cli(home.path()).arg("add").arg(repo.path()).output()?);
+    let before = fs::read(&registry)?;
+
+    // Renaming via an intermediate name for case-insensitive filesystems
+    let installed = skills.join("alpha");
+    let renamed = skills.join("Alpha");
+    let temporary = skills.join("temp-alpha");
+    fs::rename(&installed, &temporary)?;
+    fs::rename(&temporary, &renamed)?;
+    assert_eq!(
+        success(cli(home.path()).arg("list").output()?),
+        "Alpha (unmanaged)\n"
+    );
+    let expected = if installed.try_exists()? {
+        let message = "does not match the exact spelling";
+        assert!(failure(cli(home.path()).args(["remove", "alpha"]).output()?).contains(message));
+        message
+    } else {
+        "no installed skill"
+    };
+
+    write_skill(repo.path(), "alpha", "Remote update")?;
+    commit(repo.path())?;
+    assert!(failure(cli(home.path()).arg("update").output()?).contains(expected));
+    assert_eq!(fs::read(&registry)?, before);
+    assert_eq!(
+        fs::read_to_string(renamed.join("SKILL.md"))?,
+        markdown("alpha", "Original")
+    );
+    Ok(())
+}
+
+#[test]
 fn selects_skills_and_updates_changed_directories() -> Result<()> {
     let repo = tempdir()?;
     let home = tempdir()?;

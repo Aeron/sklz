@@ -105,8 +105,10 @@ sklz list
 
 `remove` deletes a managed skill and its registry entry if the installed
 files match the registry. If the skill directory is missing, Sklz deletes
-only the entry. It leaves unmanaged skills and local edits alone. If a
-removal fails, Sklz stops without undoing earlier removals. `rm` is an alias.
+only the entry. If the filesystem finds a directory with different spelling,
+Sklz leaves both the files and the entry alone. It also leaves unmanaged
+skills and local edits alone. If a removal fails, Sklz stops without undoing
+earlier removals. `rm` is an alias.
 
 ```text
 sklz remove [NAME]
@@ -124,10 +126,11 @@ sklz remove
 ### `update`
 
 `update` checks the sources in the registry. Sklz clones each Git repository
-at most once per run. It replaces a skill only if the installed files match
-the registry. It does not reinstall missing local copies. If a skill's path
-or name changes upstream, Sklz leaves the installed copy alone. If an update
-fails, Sklz checks the remaining skills and exits with a nonzero status.
+at most once per run. It replaces a skill only if the installed directory
+name and contents match the registry. It does not reinstall missing local
+copies. If a skill's path or name changes upstream, Sklz leaves the installed
+copy alone. If an update fails, Sklz checks the remaining skills and exits with
+a nonzero status.
 
 ```text
 sklz update [NAME | --select]
