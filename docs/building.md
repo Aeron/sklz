@@ -1,7 +1,7 @@
 # Building
 
-Building Sklz requires stable Rust and a native build toolchain. Sklz needs
-`git` on your `PATH` when using Git repositories as skill sources.
+Building Sklz requires Rust 1.89 or later and a native build toolchain.
+Sklz needs `git` on your `PATH` when using Git repositories as skill sources.
 
 Supported release targets:
 

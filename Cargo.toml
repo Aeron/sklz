@@ -2,9 +2,15 @@
 name = "sklz"
 version = "0.1.0"
 edition = "2024"
-description = "Manage agent skills in ~/.agents/skills without JavaScript."
+rust-version = "1.89"
+authors = ["Eugene \"Aeron\" Glybin"]
+description = "Standalone CLI for managing agent skills."
+categories = ["command-line-utilities", "development-tools"]
+keywords = ["agent-skills", "ai-agents", "cli", "skill-manager", "git"]
 license = "Zlib"
+readme = "README.md"
 repository = "https://github.com/Aeron/sklz"
+include = ["/src/**/*", "/tests/**/*", "/docs/**/*.md", "/LICENSE", "/README.md"]
 
 [dependencies]
 anyhow = "1"
