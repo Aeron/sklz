@@ -143,6 +143,13 @@ sklz update [NAME | --select]
 
 Without a name or `--select`, Sklz checks every managed skill.
 
+Sklz writes `UPD NAME` to stdout for each changed skill and `NOP NAME`
+for each unchanged skill. It writes `ERR NAME: REASON` to stderr for each
+failed check. If there are no managed skills, Sklz prints a notice to
+stderr and leaves stdout empty. Each stream uses color only when connected
+to a color-capable terminal by default. Set `NO_COLOR=1` or `CLICOLOR=0`
+to disable automatic color.
+
 ```sh
 sklz update frontend-design
 sklz update --select

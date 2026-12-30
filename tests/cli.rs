@@ -55,7 +55,10 @@ fn write_skill(repo: &Path, name: &str, body: &str) -> Result<()> {
 
 fn cli(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sklz"));
-    command.env("HOME", home).env("USERPROFILE", home);
+    command
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env_remove("CLICOLOR_FORCE");
     command
 }
 
@@ -207,10 +210,9 @@ fn remove_deletes_a_managed_directory_and_clears_stale_entries() -> Result<()> {
         success(cli(home.path()).args(["rm", "beta"]).output()?),
         "Removed beta\n"
     );
-    assert_eq!(
-        success(cli(home.path()).arg("update").output()?),
-        "No managed skills\n"
-    );
+    let output = cli(home.path()).arg("update").output()?;
+    assert_eq!(output.stderr, b"No managed skills\n");
+    assert!(success(output).is_empty());
     Ok(())
 }
 
@@ -363,7 +365,7 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     fs::write(repo.path().join("README.md"), "Unrelated")?;
     commit(repo.path())?;
     let stdout = success(cli(home.path()).arg("update").output()?);
-    assert!(stdout.contains("Unchanged alpha") && stdout.contains("Unchanged beta"));
+    assert_eq!(stdout, "NOP alpha\nNOP beta\n");
     assert_eq!(fs::read(&registry)?, original_registry);
 
     fs::remove_file(alpha.join("asset.bin"))?;
@@ -382,7 +384,10 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     assert_eq!(fs::read(&registry)?, original_registry);
     assert!(skills.join("alpha/asset.bin").is_file());
 
-    success(cli(home.path()).args(["up", "alpha"]).output()?);
+    assert_eq!(
+        success(cli(home.path()).args(["up", "alpha"]).output()?),
+        "UPD alpha\n"
+    );
     assert!(!skills.join("alpha/asset.bin").exists());
     assert_eq!(
         fs::read_to_string(skills.join("alpha/replacement.txt"))?,
@@ -396,8 +401,12 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     fs::write(all_skills.join("alpha/notes.txt"), "Local notes")?;
     fs::remove_dir_all(repo.path().join("skills/group/gamma"))?;
     commit(repo.path())?;
-    let stderr = failure(cli(all_home.path()).arg("update").output()?);
-    assert!(stderr.contains("alpha has local edits") && stderr.contains("gamma:"));
+    let output = cli(all_home.path()).arg("update").output()?;
+    assert_eq!(output.stdout, b"UPD beta\n");
+    let stderr = failure(output);
+    assert!(stderr.starts_with("ERR alpha: alpha has local edits"));
+    assert!(stderr.lines().any(|line| line.starts_with("ERR gamma: ")));
+    assert!(stderr.contains("2 skill update(s) failed"));
     assert_eq!(
         fs::read_to_string(all_skills.join("alpha/notes.txt"))?,
         "Local notes"
@@ -512,7 +521,10 @@ fn preserves_unmanaged_destinations_and_rejects_source_symlinks() -> Result<()> 
     success(cli(home.path()).args(["add", source]).output()?);
     assert!(installed.join("SKILL.md").is_file());
     assert!(!installed.join(".git").exists());
-    assert!(success(cli(home.path()).arg("update").output()?).contains("Unchanged alpha"));
+    assert_eq!(
+        success(cli(home.path()).arg("update").output()?),
+        "NOP alpha\n"
+    );
     Ok(())
 }
 
@@ -576,11 +588,17 @@ fn adopts_a_matching_git_skill_without_replacing_it() -> Result<()> {
         assert_eq!(fs::metadata(&skill_file)?.ino(), before);
     }
     assert!(failure(adopt()?).contains("already managed"));
-    assert!(success(cli(home.path()).arg("update").output()?).contains("Unchanged alpha"));
+    assert_eq!(
+        success(cli(home.path()).arg("update").output()?),
+        "NOP alpha\n"
+    );
 
     write_skill(repo.path(), "alpha", "Remote update")?;
     commit(repo.path())?;
-    assert!(success(cli(home.path()).arg("update").output()?).contains("Updated alpha"));
+    assert_eq!(
+        success(cli(home.path()).arg("update").output()?),
+        "UPD alpha\n"
+    );
     assert_eq!(
         fs::read_to_string(&skill_file)?,
         markdown("alpha", "Remote update")
@@ -634,13 +652,13 @@ fn tracks_the_directory_selected_by_an_exact_github_url() -> Result<()> {
     assert_eq!(source["kind"].as_str(), Some("git"));
     assert_eq!(source["url"].as_str(), Some(repo_url));
     assert_eq!(source["path"].as_str(), Some(path));
-    assert_eq!(success(run(&["update"])?), "Unchanged unslop\n");
+    assert_eq!(success(run(&["update"])?), "NOP unslop\n");
 
     // Reading a legacy Git entry before writing the updated source
     fs::write(&registry, text.replace("\nurl = ", "\nrepo = "))?;
     fs::write(dir.join("asset.bin"), [99])?;
     commit(repo.path())?;
-    assert_eq!(success(run(&["update"])?), "Updated unslop\n");
+    assert_eq!(success(run(&["update"])?), "UPD unslop\n");
     assert_eq!(fs::read(installed.join("asset.bin"))?, [99]);
     Ok(())
 }

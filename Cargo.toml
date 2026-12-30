@@ -16,6 +16,7 @@ include = ["/src/**/*", "/tests/**/*", "/docs/**/*.md", "/LICENSE", "/README.md"
 anyhow = "1"
 blake3 = "1"
 clap = { version = "4", features = ["derive"] }
+console = "0.16"
 inquire = { version = "0.9.5", default-features = false, features = ["console"] }
 serde = { version = "1", features = ["derive"] }
 serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }

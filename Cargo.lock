@@ -715,6 +715,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "clap",
+ "console",
  "inquire",
  "serde",
  "serde-saphyr",

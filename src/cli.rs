@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use console::style;
 use inquire::{MultiSelect, ui::StyleSheet};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
@@ -250,7 +251,7 @@ fn pick_managed_skills(home: &Path, message: &str) -> Result<Vec<String>> {
     );
     let names = store::managed_skill_names(home)?;
     if names.is_empty() {
-        println!("No managed skills");
+        eprintln!("No managed skills");
     }
     pick_skills(message, names)
 }
@@ -371,7 +372,7 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
         store.registry.skills
     };
     if skills.is_empty() {
-        println!("No managed skills");
+        eprintln!("No managed skills");
         return Ok(());
     }
 
@@ -404,10 +405,10 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
             }
         })();
         match result {
-            Ok(true) => println!("Updated {name}"),
-            Ok(false) => println!("Unchanged {name}"),
+            Ok(true) => println!("{} {name}", style("UPD").green()),
+            Ok(false) => println!("{} {name}", style("NOP").yellow()),
             Err(error) => {
-                eprintln!("{name}: {error:#}");
+                eprintln!("{} {name}: {error:#}", style("ERR").red().for_stderr());
                 failed += 1;
             }
         }
