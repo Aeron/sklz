@@ -32,21 +32,33 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Installs skills from Git or a raw SKILL.md URL.
+    #[command(about = "Install or adopt skills from Git or a raw SKILL.md URL")]
     Add(AddArgs),
     /// Lists installed skills and whether sklz manages them.
-    #[command(visible_alias = "ls")]
+    #[command(
+        about = "List installed skills and their management status",
+        visible_alias = "ls"
+    )]
     List,
     /// Removes managed skills.
-    ///
-    /// Leaves locally edited skills and unmanaged directories untouched.
-    /// If the directory is already missing, removes only the registry entry.
-    /// When removing multiple skills, an error leaves earlier removals in place.
-    #[command(visible_alias = "rm")]
+    #[command(
+        about = "Remove managed skills",
+        long_about = "Remove managed skills.\n\n\
+                      Leave locally edited skills and unmanaged directories untouched. \
+                      If the directory is already missing, remove only the registry entry. \
+                      When removing multiple skills, an error leaves earlier removals in place.",
+        visible_alias = "rm"
+    )]
     Remove {
         /// Exact name of the managed skill. Omit to select skills in a terminal.
         name: Option<String>,
     },
-    /// Updates managed skills. With no arguments, updates all of them.
+    /// Updates managed skills.
+    #[command(
+        about = "Update managed skills",
+        long_about = "Update managed skills. With no arguments, check all of them.",
+        visible_alias = "up"
+    )]
     Update {
         /// Name of the managed skill.
         name: Option<String>,

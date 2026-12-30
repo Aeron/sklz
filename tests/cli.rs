@@ -78,6 +78,36 @@ fn failure(output: Output) -> String {
 }
 
 #[test]
+fn help_uses_command_descriptions_and_shows_update_alias() -> Result<()> {
+    let home = tempdir()?;
+    let help = success(
+        cli(home.path())
+            .env("NO_COLOR", "1")
+            .arg("--help")
+            .output()?,
+    );
+    for (command, description) in [
+        ("add", "Install or adopt skills"),
+        ("list", "List installed skills"),
+        ("remove", "Remove managed skills"),
+        ("update", "Update managed skills"),
+    ] {
+        assert!(help.lines().any(|line| {
+            line.trim_start().strip_prefix(command).is_some_and(|rest| {
+                rest.starts_with(' ') && rest.trim_start().starts_with(description)
+            })
+        }));
+        let output = cli(home.path())
+            .env("NO_COLOR", "1")
+            .args([command, "--help"])
+            .output()?;
+        assert!(success(output).starts_with(description));
+    }
+    assert!(help.contains("[alias: up]"));
+    Ok(())
+}
+
+#[test]
 fn lists_no_skills_without_creating_state_in_a_fresh_home() -> Result<()> {
     let home = tempdir()?;
     assert_eq!(
@@ -352,7 +382,7 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     assert_eq!(fs::read(&registry)?, original_registry);
     assert!(skills.join("alpha/asset.bin").is_file());
 
-    success(cli(home.path()).args(["update", "alpha"]).output()?);
+    success(cli(home.path()).args(["up", "alpha"]).output()?);
     assert!(!skills.join("alpha/asset.bin").exists());
     assert_eq!(
         fs::read_to_string(skills.join("alpha/replacement.txt"))?,

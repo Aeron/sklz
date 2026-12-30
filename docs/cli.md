@@ -27,7 +27,7 @@ sklz <COMMAND>
 | [`add`](#add) | Installs or adopts skills |
 | [`list`](#list), `ls` | Lists installed skills and whether Sklz manages them |
 | [`remove`](#remove), `rm` | Removes managed skills |
-| [`update`](#update) | Updates managed skills |
+| [`update`](#update), `up` | Updates managed skills |
 
 With no command, `sklz` prints usage and exits.
 
