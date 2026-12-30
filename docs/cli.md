@@ -34,6 +34,9 @@ With no command, `sklz` prints usage and exits.
 A picker opens only if both stdin and stderr are terminals. Use the arrow
 keys to move, Space to toggle a skill, Enter to confirm, and Esc to cancel.
 
+By default, Sklz uses color only on streams connected to a color-capable
+terminal. Set `NO_COLOR=1` or `CLICOLOR=0` to disable automatic color.
+
 ### `add`
 
 Plain `add` never replaces an existing skill. If a batch fails, Sklz keeps
@@ -93,9 +96,15 @@ You can use `--adopt` with either source. See
 ### `list`
 
 `list` includes directories and symlinks to directories with a `SKILL.md`
-file at the root. It sorts by directory name. Sklz prints `managed by sklz`
-if the name is in the registry and `unmanaged` otherwise. It does not read
-the skill files or change the registry. `ls` is an alias.
+file at the root. It sorts by directory name and prints the name,
+`(managed)` or `(unmanaged)`, and the local directory path. When stdout is
+connected to a terminal, Sklz aligns the columns. Otherwise, it writes
+three tab-separated fields with no header. Sklz escapes tabs and newlines
+in names and paths.
+
+If no skills are installed, Sklz prints a notice to stderr and leaves
+stdout empty. It does not read the skill files or change the registry.
+`ls` is an alias.
 
 ```sh
 sklz list
@@ -146,9 +155,7 @@ Without a name or `--select`, Sklz checks every managed skill.
 Sklz writes `UPD NAME` to stdout for each changed skill and `NOP NAME`
 for each unchanged skill. It writes `ERR NAME: REASON` to stderr for each
 failed check. If there are no managed skills, Sklz prints a notice to
-stderr and leaves stdout empty. Each stream uses color only when connected
-to a color-capable terminal by default. Set `NO_COLOR=1` or `CLICOLOR=0`
-to disable automatic color.
+stderr and leaves stdout empty.
 
 ```sh
 sklz update frontend-design

@@ -113,10 +113,9 @@ fn help_uses_command_descriptions_and_shows_update_alias() -> Result<()> {
 #[test]
 fn lists_no_skills_without_creating_state_in_a_fresh_home() -> Result<()> {
     let home = tempdir()?;
-    assert_eq!(
-        success(cli(home.path()).arg("list").output()?),
-        "No installed skills\n"
-    );
+    let output = cli(home.path()).arg("list").output()?;
+    assert_eq!(output.stderr, b"No installed skills\n");
+    assert!(success(output).is_empty());
     assert!(!home.path().join(".agents").exists());
     Ok(())
 }
@@ -129,10 +128,11 @@ fn lists_installed_skills_by_name_and_registry_membership() -> Result<()> {
     let local = skills.join("alpha");
     fs::create_dir_all(&local)?;
     fs::write(local.join("SKILL.md"), markdown("local-name", "Unmanaged"))?;
-    assert_eq!(
-        success(cli(home.path()).arg("list").output()?),
-        "alpha (unmanaged)\n"
+    let alpha = format!(
+        "alpha\t(unmanaged)\t{}\n",
+        local.to_string_lossy().escape_debug()
     );
+    assert_eq!(success(cli(home.path()).arg("list").output()?), alpha);
     assert!(!home.path().join(".agents/sklz.lock").exists());
 
     git(repo.path(), &["init", "-b", "trunk"])?;
@@ -148,14 +148,26 @@ fn lists_installed_skills_by_name_and_registry_membership() -> Result<()> {
     fs::write(skills.join("beta/SKILL.md"), "Locally edited")?;
     fs::write(skills.join("README.md"), "Not a skill")?;
     fs::create_dir(skills.join("notes"))?;
-    let expected = "alpha (unmanaged)\nbeta (managed by sklz)\n";
+    let beta = skills.join("beta");
+    let expected = format!(
+        "{alpha}beta\t(managed)\t{}\n",
+        beta.to_string_lossy().escape_debug()
+    );
     #[cfg(unix)]
     let expected = {
         use std::os::unix::fs::symlink;
         symlink(&local, skills.join("linked"))?;
         symlink(skills.join("missing"), skills.join("broken"))?;
         symlink("looped", skills.join("looped"))?;
-        format!("{expected}linked (unmanaged)\n")
+        let linked = skills.join("linked");
+        let odd = skills.join("odd\tname\n");
+        fs::create_dir(&odd)?;
+        fs::write(odd.join("SKILL.md"), "Unmanaged")?;
+        format!(
+            "{expected}linked\t(unmanaged)\t{}\nodd\\tname\\n\t(unmanaged)\t{}\n",
+            linked.to_string_lossy().escape_debug(),
+            odd.to_string_lossy().escape_debug()
+        )
     };
     for command in ["list", "ls"] {
         let output = cli(home.path()).arg(command).output()?;
@@ -202,7 +214,10 @@ fn remove_deletes_a_managed_directory_and_clears_stale_entries() -> Result<()> {
     assert!(!skills.join("alpha").exists());
     assert_eq!(
         success(cli(home.path()).arg("list").output()?),
-        "beta (managed by sklz)\n"
+        format!(
+            "beta\t(managed)\t{}\n",
+            skills.join("beta").to_string_lossy().escape_debug()
+        )
     );
 
     fs::remove_dir_all(skills.join("beta"))?;
@@ -287,7 +302,10 @@ fn preserves_a_case_renamed_skill() -> Result<()> {
     fs::rename(&temporary, &renamed)?;
     assert_eq!(
         success(cli(home.path()).arg("list").output()?),
-        "Alpha (unmanaged)\n"
+        format!(
+            "Alpha\t(unmanaged)\t{}\n",
+            renamed.to_string_lossy().escape_debug()
+        )
     );
     let expected = if installed.try_exists()? {
         let message = "does not match the exact spelling";

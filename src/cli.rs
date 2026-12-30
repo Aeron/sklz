@@ -6,12 +6,12 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use console::style;
+use console::{Alignment, measure_text_width, pad_str, style};
 use inquire::{MultiSelect, ui::StyleSheet};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{IsTerminal, stderr, stdin};
+use std::io::{IsTerminal, stderr, stdin, stdout};
 use std::path::Path;
 use tempfile::TempDir;
 
@@ -103,19 +103,45 @@ pub(crate) fn run() -> Result<()> {
     }
 }
 
-/// Prints installed skill names with their management status.
+/// Prints installed skill names, management status, and local paths.
 fn list(home: &Path) -> Result<()> {
     let skills = store::installed_skills(home)?;
     if skills.is_empty() {
-        println!("No installed skills");
+        eprintln!("No installed skills");
+        return Ok(());
     }
-    for (name, managed) in skills {
-        let status = if managed {
-            "managed by sklz"
+
+    let root = home.join(".agents/skills");
+    let rows: Vec<_> = skills
+        .into_iter()
+        .map(|(name, managed)| {
+            let path = root.join(&name);
+            (
+                name.to_string_lossy().escape_debug().to_string(),
+                managed,
+                path,
+            )
+        })
+        .collect();
+    let width = stdout().is_terminal().then(|| {
+        rows.iter()
+            .map(|(name, ..)| measure_text_width(name))
+            .max()
+            .unwrap_or_default()
+    });
+    for (name, managed, path) in rows {
+        let label = if managed { "(managed)" } else { "(unmanaged)" };
+        let status = style(label).magenta();
+        let status = if managed { status } else { status.dim() };
+        let path = path.to_string_lossy();
+        let path = style(path.escape_debug()).cyan();
+        if let Some(width) = width {
+            let name = pad_str(&name, width, Alignment::Left, None);
+            let gap = "(unmanaged)".len() - label.len() + 2;
+            println!("{name}  {status}{:gap$}{path}", "");
         } else {
-            "unmanaged"
-        };
-        println!("{} ({status})", name.to_string_lossy().escape_debug());
+            println!("{name}\t{status}\t{path}");
+        }
     }
     Ok(())
 }
@@ -238,7 +264,7 @@ fn pick_repo_skills(home: &Path, mut names: Vec<String>, mode: InstallMode) -> R
         }
     }
     if mode == InstallMode::Adopt && available.is_empty() {
-        println!("No eligible installed skills to adopt");
+        eprintln!("No eligible installed skills to adopt");
     }
     pick_skills("Select skills", available)
 }
