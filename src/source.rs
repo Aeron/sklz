@@ -111,42 +111,92 @@ fn github_repo(owner: &str, repo: &str) -> Option<String> {
     })
 }
 
-/// Clones the repository's default branch without history or submodules.
-pub fn clone_repo(repo: &str) -> Result<TempDir> {
+/// Clones the default branch, limiting remote checkouts to known directories when possible.
+pub fn clone_repo(repo: &str, paths: &[&Path]) -> Result<TempDir> {
     let repo = git_source(repo)?;
     let checkout = tempfile::tempdir()?;
+
+    // Keeping full checkouts for discovery, root skills, and paths Git may misread
+    let sparse = !Path::new(&repo).is_absolute()
+        && !paths.is_empty()
+        && paths.iter().all(|path| sparse_path(path));
+    let mut clone = Command::new("git");
+    clone.args([
+        "clone",
+        "--depth=1",
+        "--no-local",
+        "--no-recurse-submodules",
+    ]);
+    if sparse {
+        clone.args(["--filter=blob:none", "--no-checkout"]);
+    }
+    run_git(clone.args(["--", &repo]).arg(checkout.path()), "clone")?;
+
+    if sparse {
+        let git = || {
+            let mut command = Command::new("git");
+            command
+                .current_dir(checkout.path())
+                .args(["--git-dir=.git", "--work-tree=."]);
+            command
+        };
+        run_git(
+            git()
+                .args(["sparse-checkout", "set", "--cone", "--"])
+                .args(paths),
+            "sparse-checkout",
+        )?;
+        run_git(
+            git().args(["read-tree", "-mu", "--no-recurse-submodules", "HEAD"]),
+            "read-tree",
+        )?;
+    }
+    Ok(checkout)
+}
+
+/// Reports whether Git can interpret the directory as a literal cone path.
+fn sparse_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path.components().all(|component| {
+            matches!(component, Component::Normal(part) if part.to_str().is_some_and(|part| {
+                part.trim() == part
+                    && !part.eq_ignore_ascii_case(".git")
+                    && !part.contains(['*', '?', '[', ']', '\\', '\0', '\n', '\r'])
+            }))
+        })
+}
+
+/// Runs a bounded Git command against the temporary checkout.
+fn run_git(command: &mut Command, operation: &str) -> Result<()> {
     // Capturing stderr without a pipe that a Git helper could hold open
     let mut errors = tempfile::tempfile()?;
-    let mut child = Command::new("git")
-        .args([
-            "clone",
-            "--depth=1",
-            "--no-local",
-            "--no-recurse-submodules",
-            "--",
-            &repo,
-        ])
-        .arg(checkout.path())
+    let mut child = command
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
         .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(errors.try_clone()?)
         .spawn()
         .context("could not run git; repository sources require git on PATH")?;
-    if !wait_for_clone(&mut child, Duration::from_secs(120))?.success() {
+    if !wait_for_git(&mut child, operation, Duration::from_secs(120))?.success() {
         errors.rewind()?;
         let mut stderr = Vec::new();
         errors.read_to_end(&mut stderr)?;
         bail!(
-            "git clone failed: {}",
+            "git {operation} failed: {}",
             String::from_utf8_lossy(&stderr).trim()
         );
     }
-    Ok(checkout)
+    Ok(())
 }
 
-/// Waits for Git until the deadline, then kills and reaps the clone process.
-fn wait_for_clone(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
+/// Waits for Git until the deadline, then kills and reaps the process.
+fn wait_for_git(child: &mut Child, operation: &str, timeout: Duration) -> Result<ExitStatus> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
@@ -157,10 +207,10 @@ fn wait_for_clone(child: &mut Child, timeout: Duration) -> Result<ExitStatus> {
             if let Err(error) = child.kill()
                 && child.try_wait()?.is_none()
             {
-                return Err(error).context("stopping timed-out git clone");
+                return Err(error).with_context(|| format!("stopping timed-out git {operation}"));
             }
             child.wait()?;
-            bail!("git clone timed out after {timeout:?}");
+            bail!("git {operation} timed out after {timeout:?}");
         }
         thread::sleep(remaining.min(Duration::from_millis(25)));
     }
@@ -186,7 +236,7 @@ pub fn exact_git_skill(url: &str) -> Result<Option<(String, PathBuf, TempDir)>> 
     let Some((repo, target)) = github_skill_url(&uri) else {
         return Ok(None);
     };
-    let checkout = clone_repo(&repo)?;
+    let checkout = clone_repo(&repo, &[])?;
     let head = Command::new("git")
         .current_dir(checkout.path())
         .args(["symbolic-ref", "--quiet", "HEAD"])
@@ -382,7 +432,7 @@ mod tests {
     #[test]
     fn stops_a_stalled_git_child() -> Result<()> {
         let mut child = Command::new("sleep").arg("10").spawn()?;
-        let error = wait_for_clone(&mut child, Duration::from_millis(20)).unwrap_err();
+        let error = wait_for_git(&mut child, "clone", Duration::from_millis(20)).unwrap_err();
         assert!(error.to_string().contains("git clone timed out"));
         assert!(child.try_wait()?.is_some());
         Ok(())

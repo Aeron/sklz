@@ -633,15 +633,25 @@ fn tracks_the_directory_selected_by_an_exact_github_url() -> Result<()> {
     let url = "https://github.com/cursor/plugins/raw/refs/heads/release/current/pstack/skills/unslop/SKILL.md";
     let path = "pstack/skills/unslop";
     let dir = repo.path().join(path);
+    let trace = home.path().join("packets.log");
     git(repo.path(), &["init", "-b", "release/current"])?;
+    git(repo.path(), &["config", "uploadpack.allowFilter", "true"])?;
     write_skill(repo.path(), "unslop", "Portable duplicate")?;
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("SKILL.md"), markdown("unslop", "Selected plugin"))?;
     fs::write(dir.join("asset.bin"), [42])?;
+    write_skill(repo.path(), "alpha", "Also selected")?;
     commit(repo.path())?;
+    let unrelated = success(
+        Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", "HEAD:skills/group/unslop/SKILL.md"])
+            .output()?,
+    );
 
     let run = |args: &[&str]| {
         cli(home.path())
+            .env("GIT_TRACE_PACKET", &trace)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", repo.path().join("no-config"))
             .env("GIT_CONFIG_COUNT", "1")
@@ -671,14 +681,32 @@ fn tracks_the_directory_selected_by_an_exact_github_url() -> Result<()> {
     assert_eq!(source["kind"].as_str(), Some("git"));
     assert_eq!(source["url"].as_str(), Some(repo_url));
     assert_eq!(source["path"].as_str(), Some(path));
-    assert_eq!(success(run(&["update"])?), "NOP unslop\n");
+    assert_eq!(
+        success(run(&["add", repo_url, "--skill", "alpha"])?),
+        "Installed alpha\n"
+    );
+    fs::remove_file(&trace)?;
+    assert_eq!(success(run(&["update"])?), "NOP alpha\nNOP unslop\n");
+    let packets = fs::read_to_string(&trace)?;
+    assert!(packets.contains("filter blob:none"));
+    assert!(!packets.contains(&format!("want {}", unrelated.trim())));
 
     // Reading a legacy Git entry before writing the updated source
+    let text = fs::read_to_string(&registry)?;
     fs::write(&registry, text.replace("\nurl = ", "\nrepo = "))?;
     fs::write(dir.join("asset.bin"), [99])?;
     commit(repo.path())?;
-    assert_eq!(success(run(&["update"])?), "UPD unslop\n");
+    assert_eq!(success(run(&["update"])?), "NOP alpha\nUPD unslop\n");
     assert_eq!(fs::read(installed.join("asset.bin"))?, [99]);
+
+    fs::remove_dir_all(repo.path().join("skills/group/alpha"))?;
+    fs::write(dir.join("asset.bin"), [100])?;
+    commit(repo.path())?;
+    let output = run(&["update"])?;
+    assert_eq!(output.stdout, b"UPD unslop\n");
+    assert!(failure(output).starts_with("ERR alpha: skill path is missing"));
+    assert!(home.path().join(".agents/skills/alpha/SKILL.md").is_file());
+    assert_eq!(fs::read(installed.join("asset.bin"))?, [100]);
     Ok(())
 }
 

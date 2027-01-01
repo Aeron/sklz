@@ -135,11 +135,13 @@ sklz remove
 ### `update`
 
 `update` checks the sources in the registry. Sklz clones each Git repository
-at most once per run. It replaces a skill only if the installed directory
-name and contents match the registry. It does not reinstall missing local
-copies. If a skill's path or name changes upstream, Sklz leaves the installed
-copy alone. If an update fails, Sklz checks the remaining skills and exits with
-a nonzero status.
+at most once per run. For remote repositories, it uses sparse checkout when
+it can limit the checkout to the selected skill directories. Servers without
+Git object filtering may still send the full snapshot. Sklz replaces a skill
+only if the installed directory name and contents match the registry. It does
+not reinstall missing local copies. If a skill's path or name changes upstream,
+Sklz leaves the installed copy alone. If an update fails, Sklz checks the
+remaining skills and exits with a nonzero status.
 
 ```text
 sklz update [NAME | --select]

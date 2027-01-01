@@ -193,7 +193,7 @@ fn add_repo(
         source::validate_name(name)?;
     }
     let repo = source::git_source(input)?;
-    let checkout = source::clone_repo(&repo)?;
+    let checkout = source::clone_repo(&repo, &[])?;
     let found = source::discover(checkout.path(), &requested)?;
     ensure!(!found.is_empty(), "no valid SKILL.md files found");
     if !all && requested.is_empty() && found.len() > 1 {
@@ -408,29 +408,37 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
         eprintln!("Checking {count} managed {label}...");
     }
 
-    let mut checkouts = HashMap::<String, Result<TempDir>>::new();
+    // Collecting the paths each shared checkout needs before fetching
+    let mut paths_by_repo = HashMap::<&str, Vec<&Path>>::new();
+    for entry in skills.values() {
+        if let Source::Git { url, path } = &entry.source {
+            paths_by_repo.entry(url).or_default().push(path);
+        }
+    }
+
+    let mut checkouts = HashMap::<&str, Result<TempDir>>::new();
     let mut failed = 0;
-    for (name, entry) in skills {
+    for (name, entry) in &skills {
         let result = (|| match &entry.source {
             Source::Git { url, path } => {
                 let checkout = checkouts
-                    .entry(url.clone())
-                    .or_insert_with(|| source::clone_repo(url))
+                    .entry(url)
+                    .or_insert_with(|| source::clone_repo(url, &paths_by_repo[url.as_str()]))
                     .as_ref()
                     .map_err(|error| anyhow::anyhow!("{error:#}"))?;
                 let dir = source::skill_dir(checkout.path(), path)?;
-                apply_update(home, &name, &entry, |stage| {
-                    source::copy_skill(&dir, stage, &name)
+                apply_update(home, name, entry, |stage| {
+                    source::copy_skill(&dir, stage, name)
                 })
             }
             Source::Exact { url } => {
                 let bytes = source::download(url)?;
                 let actual = source::skill_name(&bytes)?;
                 ensure!(
-                    actual == name,
+                    actual == *name,
                     "upstream skill name changed from {name} to {actual}"
                 );
-                apply_update(home, &name, &entry, |stage| {
+                apply_update(home, name, entry, |stage| {
                     fs::write(stage.join(source::SKILL_FILE), bytes)?;
                     Ok(())
                 })
