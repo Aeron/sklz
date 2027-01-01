@@ -150,7 +150,8 @@ sklz update [NAME | --select]
 | `NAME` | positional | Exact name of one managed skill |
 | `--select` | presence flag | Picks managed skills to update in a terminal. Use without `NAME`. |
 
-Without a name or `--select`, Sklz checks every managed skill.
+Without a name or `--select`, Sklz checks every managed skill. When stderr
+is a terminal, Sklz reports how many skills it will check before fetching.
 
 Sklz writes `UPD NAME` to stdout for each changed skill and `NOP NAME`
 for each unchanged skill. It writes `ERR NAME: REASON` to stderr for each

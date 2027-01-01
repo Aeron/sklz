@@ -382,8 +382,9 @@ fn selects_skills_and_updates_changed_directories() -> Result<()> {
     let original_registry = fs::read(&registry)?;
     fs::write(repo.path().join("README.md"), "Unrelated")?;
     commit(repo.path())?;
-    let stdout = success(cli(home.path()).arg("update").output()?);
-    assert_eq!(stdout, "NOP alpha\nNOP beta\n");
+    let output = cli(home.path()).arg("update").output()?;
+    assert!(output.stderr.is_empty());
+    assert_eq!(success(output), "NOP alpha\nNOP beta\n");
     assert_eq!(fs::read(&registry)?, original_registry);
 
     fs::remove_file(alpha.join("asset.bin"))?;

@@ -402,6 +402,12 @@ fn update(home: &Path, name: Option<String>, select: bool) -> Result<()> {
         return Ok(());
     }
 
+    if stderr().is_terminal() {
+        let count = skills.len();
+        let label = if count == 1 { "skill" } else { "skills" };
+        eprintln!("Checking {count} managed {label}...");
+    }
+
     let mut checkouts = HashMap::<String, Result<TempDir>>::new();
     let mut failed = 0;
     for (name, entry) in skills {
